@@ -1,11 +1,32 @@
 
 import { extension_settings, getContext } from "../../../extensions.js";
 import { saveSettingsDebounced, callPopup, getRequestHeaders, saveChat, reloadCurrentChat, saveCharacterDebounced } from "../../../../script.js";
+import {
+    isAnthropicEndpoint,
+    normalizeEndpointUrl,
+    buildRequestHeaders,
+    readSSEResponse,
+    cleanYamlOutput,
+    formatApiError,
+    fetchModelList,
+    sendIndependentRequest,
+    sendStProfileRequest,
+    sendMainApiRequest,
+} from "./api-client.js";
+import {
+    LORE_MODES,
+    DEFAULT_LORECODEX_CONFIG,
+    normalizeLoreCodexConfig,
+    loadLoreCodexCorpora,
+    buildLoreCodexFrameworkPrompt,
+    cleanFrameworkOutput,
+    retrieveLoreCodexContext,
+} from "./lorecodex-bridge.js";
 
 const extensionName = "st-persona-weaver";
-const CURRENT_VERSION = "3.4.6"; // Lifecycle/Timeline exception for not-yet-happened fields
+const CURRENT_VERSION = "3.5.0";
 
-const UPDATE_CHECK_URL = "https://raw.githubusercontent.com/sssilvia27/st-persona-weaver/main/manifest.json";
+const UPDATE_CHECK_URL = "https://raw.githubusercontent.com/yunx738/st-persona-weaver/main/manifest.json";
 
 // Storage Keys
 const STORAGE_KEY_HISTORY = 'pw_history_v29_new_template'; 
@@ -353,8 +374,9 @@ const fallbackSystemPrompt =
 
 const defaultSettings = {
     autoSwitchPersona: true, syncToWorldInfo: false,
-    historyLimit: 9999, 
+    historyLimit: 9999,
     apiSource: 'main',
+    stProfileId: '',
     indepApiUrl: 'https://api.openai.com/v1', indepApiKey: '', indepApiModel: 'gpt-3.5-turbo',
     // 独立 API 请求超时（秒）。Claude / 第三方中转站输出长 YAML 经常 >2min，默认给 5 min。
     indepTimeout: 300,
@@ -394,7 +416,8 @@ let lastRawResponse = "";
 let isProcessing = false;
 let currentGreetingsList = []; 
 let wiSelectionCache = {};
-let uiStateCache = { templateExpanded: true, theme: 'style.css', generationMode: 'user', generationPreset: 'current', avatarRef: { enabled: false, selectedIds: [] }, chatHistory: { enabled: false, preset: '20', floorFrom: '', floorTo: '', excludeTags: [], includeTags: [] } }; 
+let uiStateCache = { templateExpanded: true, theme: 'style.css', generationMode: 'user', generationPreset: 'current', avatarRef: { enabled: false, selectedIds: [] }, chatHistory: { enabled: false, preset: '20', floorFrom: '', floorTo: '', excludeTags: [], includeTags: [] }, loreCodex: { ...DEFAULT_LORECODEX_CONFIG } };
+let loreCodexCorporaCache = []; 
 let avatarImagesCache = []; // [{id, name, base64, tags:['user'|'npc'], addedAt}]
 let currentUserAvatarBase64 = null; // pre-loaded on panel open
 let hasNewVersion = false;
@@ -429,6 +452,31 @@ ${content}
 """`;
 }
 
+function getActiveUserName() {
+    try {
+        const ctx = getContext();
+        if (ctx && typeof ctx.name1 === 'string' && ctx.name1.trim()) return ctx.name1.trim();
+    } catch { /* ignore */ }
+    const domName = $('.persona_name').first().text().trim()
+        || $('h5#your_name').text().trim()
+        || String($('#your_name').val() || '').trim();
+    if (domName) return domName;
+    try {
+        const ctx = getContext();
+        if (ctx?.powerUserSettings?.persona_selected) return String(ctx.powerUserSettings.persona_selected).trim();
+    } catch { /* ignore */ }
+    return "User";
+}
+
+function getStConnectionProfiles() {
+    try {
+        const ctx = getContext();
+        const profiles = ctx?.extensionSettings?.connectionManager?.profiles;
+        if (Array.isArray(profiles)) return profiles;
+    } catch { /* ignore */ }
+    return [];
+}
+
 function getCharacterInfoText() {
     if (window.TavernHelper && window.TavernHelper.getCharData) {
         const charData = window.TavernHelper.getCharData('current');
@@ -441,10 +489,10 @@ function getCharacterInfoText() {
         return text;
     }
     const context = getContext();
-    const charId = SillyTavern.getCurrentChatId ? SillyTavern.characterId : context.characterId; 
-    if (charId === undefined || !context.characters[charId]) return "";
+    const charId = context?.characterId;
+    if (charId === undefined || charId === null || !context?.characters?.[charId]) return "";
     const char = context.characters[charId];
-    const data = char.data || char; 
+    const data = char.data || char;
     let text = "";
     if (data.description) text += `Description:\n${data.description}\n`;
     if (data.personality) text += `Personality:\n${data.personality}\n`;
@@ -499,6 +547,29 @@ function estimateTokens(text) {
     return Math.ceil(cjk * 1.5 + words * 1.3);
 }
 
+function getFallbackChatMessages(floorFrom, floorTo, limit) {
+    try {
+        const ctx = getContext();
+        const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+        if (chat.length === 0) return [];
+        const normalized = chat.map((m, idx) => ({
+            message_id: idx,
+            is_user: Boolean(m?.is_user),
+            name: m?.name || (m?.is_user ? 'User' : 'Char'),
+            message: String(m?.mes ?? m?.message ?? ''),
+        }));
+        if (floorFrom !== '' && floorTo !== '' && !isNaN(floorFrom) && !isNaN(floorTo)) {
+            const fromIdx = Math.max(0, parseInt(floorFrom, 10));
+            const toIdx = Math.min(normalized.length - 1, parseInt(floorTo, 10));
+            if (fromIdx <= toIdx) return normalized.slice(fromIdx, toIdx + 1);
+            return [];
+        }
+        return normalized.slice(-Math.max(1, limit || 20));
+    } catch {
+        return [];
+    }
+}
+
 async function getChatHistoryText(limit = 15) {
     if (window.TavernHelper && window.TavernHelper.getChatMessages) {
         try {
@@ -506,37 +577,44 @@ async function getChatHistoryText(limit = 15) {
             if (!Array.isArray(messages)) return "";
             return messages.map(msg => {
                 const role = msg.is_user ? 'User' : (msg.name || 'Char');
-                const content = msg.message.replace(/<[^>]*>/g, ''); 
+                const content = String(msg.message || '').replace(/<[^>]*>/g, ''); 
                 return `${role}: ${content}`;
             }).join('\n');
         } catch (e) {
             console.warn("[PW] Failed to fetch chat history:", e);
         }
     }
-    return "";
+    const fallback = getFallbackChatMessages('', '', limit);
+    return fallback.map(msg => {
+        const role = msg.is_user ? 'User' : (msg.name || 'Char');
+        const content = msg.message.replace(/<[^>]*>/g, '');
+        return `${role}: ${content}`;
+    }).join('\n');
 }
 
 async function fetchChatHistoryFiltered(opts = {}) {
-    if (!window.TavernHelper || !window.TavernHelper.getChatMessages) return { text: "", messages: [], tokenEstimate: 0 };
-
     const chatConf = uiStateCache.chatHistory || {};
     const floorFrom = opts.floorFrom ?? chatConf.floorFrom;
     const floorTo = opts.floorTo ?? chatConf.floorTo;
     const preset = opts.preset ?? chatConf.preset ?? '20';
     const excludeTags = opts.excludeTags ?? chatConf.excludeTags ?? [];
     const includeTags = opts.includeTags ?? chatConf.includeTags ?? [];
+    const limit = preset === 'all' ? 9999 : parseInt(preset, 10) || 20;
 
     let messages = [];
-    try {
-        if (floorFrom !== '' && floorTo !== '' && !isNaN(floorFrom) && !isNaN(floorTo)) {
-            messages = window.TavernHelper.getChatMessages(`${floorFrom}-${floorTo}`);
-        } else {
-            const limit = preset === 'all' ? 9999 : parseInt(preset) || 20;
-            messages = window.TavernHelper.getChatMessages(`-${limit}-{{lastMessageId}}`);
+    if (window.TavernHelper && window.TavernHelper.getChatMessages) {
+        try {
+            if (floorFrom !== '' && floorTo !== '' && !isNaN(floorFrom) && !isNaN(floorTo)) {
+                messages = window.TavernHelper.getChatMessages(`${floorFrom}-${floorTo}`);
+            } else {
+                messages = window.TavernHelper.getChatMessages(`-${limit}-{{lastMessageId}}`);
+            }
+        } catch (e) {
+            console.warn("[PW] fetchChatHistoryFiltered error:", e);
+            messages = [];
         }
-    } catch (e) {
-        console.warn("[PW] fetchChatHistoryFiltered error:", e);
-        return { text: "", messages: [], tokenEstimate: 0 };
+    } else {
+        messages = getFallbackChatMessages(floorFrom, floorTo, limit);
     }
 
     if (!Array.isArray(messages)) return { text: "", messages: [], tokenEstimate: 0 };
@@ -558,9 +636,10 @@ async function fetchChatHistoryFiltered(opts = {}) {
 }
 
 async function scanChatTags(limit = 30) {
-    if (!window.TavernHelper || !window.TavernHelper.getChatMessages) return [];
     try {
-        const msgs = window.TavernHelper.getChatMessages(`-${limit}-{{lastMessageId}}`);
+        const msgs = (window.TavernHelper && window.TavernHelper.getChatMessages)
+            ? window.TavernHelper.getChatMessages(`-${limit}-{{lastMessageId}}`)
+            : getFallbackChatMessages('', '', limit);
         if (!Array.isArray(msgs)) return [];
         const tagCounts = {};
         msgs.forEach(msg => {
@@ -720,16 +799,23 @@ async function collectContextData() {
 
 function getActivePersonaDescription() {
     const domVal = $('#persona_description').val();
-    if (domVal !== undefined && domVal !== null) return domVal;
+    if (domVal !== undefined && domVal !== null && String(domVal).length > 0) return String(domVal);
     const context = getContext();
     if (context && context.powerUserSettings) {
-        if (context.powerUserSettings.persona_description) return context.powerUserSettings.persona_description;
-        const selected = context.powerUserSettings.persona_selected;
-        if (selected && context.powerUserSettings.personas && context.powerUserSettings.personas[selected]) {
-            return context.powerUserSettings.personas[selected];
+        const pus = context.powerUserSettings;
+        if (pus.persona_description) return pus.persona_description;
+        const avatarId = (typeof window !== 'undefined' && window.user_avatar)
+            || $('#user_avatar_block .avatar-container.selected').attr('data-avatar-id')
+            || '';
+        if (avatarId && pus.persona_descriptions && pus.persona_descriptions[avatarId]?.description) {
+            return pus.persona_descriptions[avatarId].description;
+        }
+        const selected = pus.persona_selected;
+        if (selected && pus.personas && typeof pus.personas[selected] === 'string') {
+            return pus.personas[selected];
         }
     }
-    return "";
+    return domVal !== undefined && domVal !== null ? String(domVal) : "";
 }
 
 function getUserAvatarUrl() {
@@ -867,11 +953,13 @@ function getRealSystemPrompt(selectedPreset) {
         } catch (e) { console.warn("[PW] 从预设获取 System Prompt 失败:", e); }
     }
     
-    // Last resort fallback
-    if (SillyTavern.chatCompletionSettings) {
-        const settings = SillyTavern.chatCompletionSettings;
-        const main = settings.main_prompt || "";
-        const jb = (settings.jailbreak_toggle && settings.jailbreak_prompt) ? settings.jailbreak_prompt : "";
+    // Last resort fallback (safe check without assuming global SillyTavern.chatCompletionSettings)
+    const stCtx = getContext();
+    const ccSettings = stCtx?.chatCompletionSettings
+        || (typeof SillyTavern !== 'undefined' ? SillyTavern?.chatCompletionSettings : null);
+    if (ccSettings) {
+        const main = ccSettings.main_prompt || "";
+        const jb = (ccSettings.jailbreak_toggle && ccSettings.jailbreak_prompt) ? ccSettings.jailbreak_prompt : "";
         if (main || jb) return `${main}\n\n${jb}`;
     }
     return null;
@@ -895,22 +983,28 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
     let charName = "Char";
     if (window.TavernHelper && window.TavernHelper.getCharData) {
         const cData = window.TavernHelper.getCharData('current');
-        if (cData) charName = cData.name;
+        if (cData && cData.name) charName = cData.name;
+    } else {
+        const stCtx = getContext();
+        const cObj = stCtx?.characters?.[stCtx?.characterId];
+        if (cObj?.name) charName = cObj.name;
     }
-    const currentName = $('.persona_name').first().text().trim() || 
-                        $('h5#your_name').text().trim() || "User";
+    const currentName = getActiveUserName();
 
-    if (!promptsCache || !promptsCache.personaGen) loadData(); 
+    if (!promptsCache || !promptsCache.personaGen) loadData();
 
-    const rawCharInfo = getCharacterInfoText(); 
-    const rawWi = data.wiText || ""; 
+    const rawCharInfo = getCharacterInfoText();
+    const rawWi = data.wiText || "";
     const rawGreetings = data.greetingsText || "";
     const currentText = data.currentText || "";
     const requestText = data.request || "";
-    
+
     const isNpcMode = uiStateCache.generationMode === 'npc';
     const chatHistConf = uiStateCache.chatHistory || {};
     const chatInferEnabled = chatHistConf.enabled && !isTemplateMode;
+    const loreCodexConf = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+    const useLoreFramework = loreCodexConf.useFramework && !isTemplateMode;
+    const useLoreRetrieval = loreCodexConf.enabled && !isTemplateMode;
 
     let rawUserPersona = "";
     let rawChatHistory = "";
@@ -920,170 +1014,229 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
         rawUserPersona = getActivePersonaDescription();
     } else if (isNpcMode && !isTemplateMode) {
         rawUserPersona = getActivePersonaDescription();
+    } else if (useLoreFramework && !isTemplateMode) {
+        rawUserPersona = getActivePersonaDescription();
     }
 
-    const wrappedCharInfo = wrapAsXiTaReference(rawCharInfo, `Entity Profile: ${charName}`);
-    const wrappedWi = wrapAsXiTaReference(rawWi, "Global State Variables"); 
-    const wrappedGreetings = wrapAsXiTaReference(rawGreetings, "Init Sequence");
-    const wrappedTags = wrapAsXiTaReference(getCurrentTemplate(), "Schema Definition");
-    const wrappedInput = wrapInputForSafety(requestText, currentText, data.mode === 'refine');
-    
-    const wrappedUserPersona = (isNpcMode || chatInferEnabled) ? wrapAsXiTaReference(rawUserPersona, `User Profile: ${currentName}`) : "";
-    const wrappedChatHistory = chatInferEnabled ? wrapAsXiTaReference(rawChatHistory, `Chat History Reference`) : "";
-
-    // [Fix 10] Use selected preset logic
-    let activeSystemPrompt = getRealSystemPrompt(uiStateCache.generationPreset);
-
-    if (!activeSystemPrompt && uiStateCache.generationPreset !== 'pure') {
-        activeSystemPrompt = fallbackSystemPrompt.replace(/{{user}}/g, currentName);
-    } else if (activeSystemPrompt) {
-        // [Fix 9] Prevent WI duplication by stripping macros from fetched system prompt
-        activeSystemPrompt = activeSystemPrompt
-            .replace(/{{user}}/g, currentName)
-            .replace(/{{char}}/g, charName)
-            .replace(/{{world_info}}/gi, '')
-            .replace(/{{wInfo}}/gi, '')
-            .replace(/{{worldInfo}}/gi, '');
-    } else {
-        // Pure mode returns empty string
-        activeSystemPrompt = ""; 
-    }
-
-    let userMessageContent = "";
-    let prefillContent = "```yaml\n基本信息:"; 
-
-    if (isTemplateMode) {
-        const isRefine = data.mode === 'refine';
-
-        let storedPrompt = isNpcMode
-            ? (promptsCache.npcTemplateGen || '')
-            : (promptsCache.templateGen || '');
-        const defaultPrompt = isNpcMode ? defaultNpcTemplateGenPrompt : defaultTemplateGenPrompt;
-
-        let basePrompt = (storedPrompt && storedPrompt.includes('{{userRequirements}}'))
-            ? storedPrompt
-            : defaultPrompt;
-
-        const templateBlock = isRefine && currentText
-            ? `[Current Template to Refine]:\n\`\`\`yaml\n${currentText}\n\`\`\``
-            : '';
-        const reqBlock = requestText.trim()
-            ? `[User Requirements]:\n${requestText.trim()}`
-            : '';
-
-        userMessageContent = basePrompt
-            .replace(/{{user}}/g, currentName)
-            .replace(/{{char}}/g, charName)
-            .replace(/{{charInfo}}/g, wrappedCharInfo)
-            .replace(/{{currentTemplate}}/g, templateBlock)
-            .replace(/{{userRequirements}}/g, reqBlock);
-
-        if (reqBlock && !userMessageContent.includes('[User Requirements]')) {
-            userMessageContent += '\n\n' + reqBlock;
-        }
-
-        prefillContent = "```yaml\n";
-    } else if (chatInferEnabled) {
-        const targetName = isNpcMode ? charName : currentName;
-        const existingBlock = (currentText && currentText.trim().length > 20)
-            ? wrapAsXiTaReference(currentText, `Existing Profile: ${targetName}`)
-            : '';
-        let basePrompt = isNpcMode
-            ? (promptsCache.npcChatInfer || defaultNpcChatInferPrompt)
-            : (promptsCache.chatInfer || defaultChatInferPrompt);
-
-        userMessageContent = basePrompt
-            .replace(/{{user}}/g, currentName)
-            .replace(/{{char}}/g, charName)
-            .replace(/{{targetName}}/g, targetName)
-            .replace(/{{charInfo}}/g, wrappedCharInfo)
-            .replace(/{{greetings}}/g, wrappedGreetings)
-            .replace(/{{template}}/g, wrappedTags)
-            .replace(/{{input}}/g, wrappedInput)
-            .replace(/{{currentText}}/g, existingBlock)
-            .replace(/{{userPersona}}/g, wrappedUserPersona)
-            .replace(/{{chatHistory}}/g, wrappedChatHistory);
-    } else {
-        let basePrompt = isNpcMode
-            ? (promptsCache.npcGen || defaultNpcGenPrompt)
-            : (promptsCache.personaGen || defaultPersonaGenPrompt);
-        
-        userMessageContent = basePrompt
-            .replace(/{{user}}/g, currentName)
-            .replace(/{{char}}/g, charName)
-            .replace(/{{charInfo}}/g, wrappedCharInfo)
-            .replace(/{{greetings}}/g, wrappedGreetings)
-            .replace(/{{template}}/g, wrappedTags)
-            .replace(/{{input}}/g, wrappedInput)
-            .replace(/{{userPersona}}/g, wrappedUserPersona)
-            .replace(/{{chatHistory}}/g, wrappedChatHistory);
-    }
-
-    // NPC多角色指令已在 defaultNpcGenPrompt 中包含，无需运行时注入
-
-    const updateDebugView = (messages) => {
-        let debugText = `=== 发送时间: ${new Date().toLocaleTimeString()} ===\n`;
-        const modeStr = isNpcMode ? 'NPC' : 'User';
-        const chatInferStr = chatInferEnabled ? ' [聊天推断]' : '';
-        debugText += `=== 模式: ${isTemplateMode ? `${modeStr}模版生成` : (data.mode === 'refine' ? `${modeStr}润色` : `${modeStr}人设生成`)}${chatInferStr} ===\n`;
-        debugText += `=== 预设策略: ${uiStateCache.generationPreset === 'pure' ? '✨ 纯净模式 (Pure Mode)' : (uiStateCache.generationPreset === 'current' ? '跟随酒馆预设 (Default)' : uiStateCache.generationPreset)} ===\n\n`;
-        messages.forEach((msg, idx) => {
-            debugText += `[BLOCK ${idx + 1}: ${msg.role.toUpperCase()}]\n`;
-            if (Array.isArray(msg.content)) {
-                const textParts = msg.content.filter(b => b.type === 'text').map(b => b.text);
-                const hasImage = msg.content.some(b => b.type === 'image_url');
-                debugText += `--- START ---\n${hasImage ? '[📷 User Avatar Image Attached]\n' : ''}${textParts.join('\n')}\n--- END ---\n\n`;
-            } else {
-                debugText += `--- START ---\n${msg.content}\n--- END ---\n\n`;
-            }
-        });
-        const $debugArea = $('#pw-debug-preview');
-        if ($debugArea.length) $debugArea.val(debugText);
-    };
-
-    // Collect selected avatar images (auto-enabled when any image is selected)
-    const avatarConf = uiStateCache.avatarRef || {};
-    const selectedAvatarImages = [];
-    if (!isTemplateMode && avatarConf.selectedIds && avatarConf.selectedIds.length > 0) {
-        for (const id of avatarConf.selectedIds) {
-            if (id === '__user_current__' && currentUserAvatarBase64) {
-                selectedAvatarImages.push(currentUserAvatarBase64);
-            } else {
-                const img = avatarImagesCache.find(i => i.id === id);
-                if (img && img.base64) selectedAvatarImages.push(img.base64);
-            }
-        }
-    }
-
-    console.log(`[PW] Sending Prompt... Mode: ${isNpcMode ? 'NPC' : 'User'}${selectedAvatarImages.length ? ` [+${selectedAvatarImages.length} images]` : ''}`);
-    
-    let responseContent = "";
     const controller = new AbortController();
-    // 超时可配置：默认 300 秒（v3.4 起），原先是硬编码 120 秒，Claude / 中转站经常超时
     const timeoutSec = Number(apiConfig && apiConfig.indepTimeout) > 0
         ? Number(apiConfig.indepTimeout)
         : getIndepTimeoutSec();
     let timedOutBySelf = false;
     const timeoutId = setTimeout(() => { timedOutBySelf = true; try { controller.abort(); } catch {} }, timeoutSec * 1000);
-    // 流式开关：默认 ON。非流式请求长 YAML 时会被反代 504 Gateway Timeout。
     const useStream = (apiConfig && typeof apiConfig.indepStream === 'boolean')
         ? apiConfig.indepStream
         : getIndepStreamEnabled();
-    // max_tokens 由 resolveMaxTokens() 按模型名自动推断，不再由用户配置
-    console.log(`[PW] Request timeout=${timeoutSec}s, stream=${useStream}`);
 
+    const setLoreStatus = (msg) => {
+        const $st = $('#pw-lorecodex-status');
+        if (!$st.length) return;
+        if (msg) {
+            $st.text(msg).show();
+        } else {
+            $st.text('').hide();
+        }
+    };
+
+    // Optional LoreCodex retrieval (strictly 0 calls when switch is OFF!)
+    // LoreCodex ONLY retrieves canon facts & style; persona writing is ALWAYS done by st-persona-weaver's own model.
+    let loreResult = { used: false, promptBlock: '', corpusName: '', modeLabel: '', engineUsed: '', warning: '' };
     try {
+        if (useLoreRetrieval) {
+            loreResult = await retrieveLoreCodexContext({
+                config: loreCodexConf,
+                userRequest: requestText,
+                charName,
+                userName: currentName,
+                isNpcMode,
+                onProgress: (ev) => {
+                    const summary = typeof ev === 'string' ? ev : String(ev?.summary || '').trim();
+                    if (summary) setLoreStatus(`书库检索中：${summary}`);
+                },
+                signal: controller.signal,
+            });
+            if (loreResult.warning) {
+                toastr.warning(loreResult.warning);
+            }
+            if (loreResult.used) {
+                setLoreStatus(`已获取《${loreResult.corpusName}》参考资料，正在由当前模型生成人设...`);
+            } else {
+                setLoreStatus('');
+            }
+        }
+
+        const wrappedCharInfo = wrapAsXiTaReference(rawCharInfo, `Entity Profile: ${charName}`);
+        const wrappedWi = wrapAsXiTaReference(rawWi, "Global State Variables");
+        const wrappedGreetings = wrapAsXiTaReference(rawGreetings, "Init Sequence");
+        const wrappedTags = wrapAsXiTaReference(getCurrentTemplate(), "Schema Definition");
+        const wrappedInput = wrapInputForSafety(requestText, currentText, data.mode === 'refine');
+
+        const wrappedUserPersona = (isNpcMode || chatInferEnabled) ? wrapAsXiTaReference(rawUserPersona, `User Profile: ${currentName}`) : "";
+        const wrappedChatHistory = chatInferEnabled ? wrapAsXiTaReference(rawChatHistory, `Chat History Reference`) : "";
+
+        // [Fix 10] Use selected preset logic
+        let activeSystemPrompt = getRealSystemPrompt(uiStateCache.generationPreset);
+
+        if (!activeSystemPrompt && uiStateCache.generationPreset !== 'pure') {
+            activeSystemPrompt = useLoreFramework
+                ? ''
+                : fallbackSystemPrompt.replace(/{{user}}/g, currentName);
+        } else if (activeSystemPrompt) {
+            // [Fix 9] Prevent WI duplication by stripping macros from fetched system prompt
+            activeSystemPrompt = activeSystemPrompt
+                .replace(/{{user}}/g, currentName)
+                .replace(/{{char}}/g, charName)
+                .replace(/{{world_info}}/gi, '')
+                .replace(/{{wInfo}}/gi, '')
+                .replace(/{{worldInfo}}/gi, '');
+        } else {
+            activeSystemPrompt = "";
+        }
+
+        let userMessageContent = "";
+        let prefillContent = useLoreFramework ? "" : "```yaml\n基本信息:";
+
+        if (isTemplateMode) {
+            const isRefine = data.mode === 'refine';
+
+            let storedPrompt = isNpcMode
+                ? (promptsCache.npcTemplateGen || '')
+                : (promptsCache.templateGen || '');
+            const defaultPrompt = isNpcMode ? defaultNpcTemplateGenPrompt : defaultTemplateGenPrompt;
+
+            let basePrompt = (storedPrompt && storedPrompt.includes('{{userRequirements}}'))
+                ? storedPrompt
+                : defaultPrompt;
+
+            const templateBlock = isRefine && currentText
+                ? `[Current Template to Refine]:\n\`\`\`yaml\n${currentText}\n\`\`\``
+                : '';
+            const reqBlock = requestText.trim()
+                ? `[User Requirements]:\n${requestText.trim()}`
+                : '';
+
+            userMessageContent = basePrompt
+                .replace(/{{user}}/g, currentName)
+                .replace(/{{char}}/g, charName)
+                .replace(/{{charInfo}}/g, wrappedCharInfo)
+                .replace(/{{currentTemplate}}/g, templateBlock)
+                .replace(/{{userRequirements}}/g, reqBlock);
+
+            if (reqBlock && !userMessageContent.includes('[User Requirements]')) {
+                userMessageContent += '\n\n' + reqBlock;
+            }
+
+            prefillContent = "```yaml\n";
+        } else if (useLoreFramework) {
+            // LoreCodex Markdown adaptation framework, written 100% by st-persona-weaver's own model
+            userMessageContent = buildLoreCodexFrameworkPrompt({
+                mode: loreCodexConf.mode,
+                isNpcMode,
+                isRefine: data.mode === 'refine',
+                userName: currentName,
+                charName,
+                charInfo: rawCharInfo,
+                greetings: rawGreetings,
+                userPersona: rawUserPersona,
+                chatHistory: rawChatHistory,
+                currentText,
+                userRequest: requestText,
+                corpusName: loreResult.corpusName || '',
+            });
+            prefillContent = "";
+        } else if (chatInferEnabled) {
+            const targetName = isNpcMode ? charName : currentName;
+            const existingBlock = (currentText && currentText.trim().length > 20)
+                ? wrapAsXiTaReference(currentText, `Existing Profile: ${targetName}`)
+                : '';
+            let basePrompt = isNpcMode
+                ? (promptsCache.npcChatInfer || defaultNpcChatInferPrompt)
+                : (promptsCache.chatInfer || defaultChatInferPrompt);
+
+            userMessageContent = basePrompt
+                .replace(/{{user}}/g, currentName)
+                .replace(/{{char}}/g, charName)
+                .replace(/{{targetName}}/g, targetName)
+                .replace(/{{charInfo}}/g, wrappedCharInfo)
+                .replace(/{{greetings}}/g, wrappedGreetings)
+                .replace(/{{template}}/g, wrappedTags)
+                .replace(/{{input}}/g, wrappedInput)
+                .replace(/{{currentText}}/g, existingBlock)
+                .replace(/{{userPersona}}/g, wrappedUserPersona)
+                .replace(/{{chatHistory}}/g, wrappedChatHistory);
+        } else {
+            let basePrompt = isNpcMode
+                ? (promptsCache.npcGen || defaultNpcGenPrompt)
+                : (promptsCache.personaGen || defaultPersonaGenPrompt);
+
+            userMessageContent = basePrompt
+                .replace(/{{user}}/g, currentName)
+                .replace(/{{char}}/g, charName)
+                .replace(/{{charInfo}}/g, wrappedCharInfo)
+                .replace(/{{greetings}}/g, wrappedGreetings)
+                .replace(/{{template}}/g, wrappedTags)
+                .replace(/{{input}}/g, wrappedInput)
+                .replace(/{{userPersona}}/g, wrappedUserPersona)
+                .replace(/{{chatHistory}}/g, wrappedChatHistory);
+        }
+
+        const updateDebugView = (messages) => {
+            let debugText = `=== 发送时间: ${new Date().toLocaleTimeString()} ===\n`;
+            const modeStr = isNpcMode ? 'NPC' : 'User';
+            const chatInferStr = chatInferEnabled ? ' [聊天推断]' : '';
+            const frameworkStr = useLoreFramework ? ' [LoreCodex同人框架]' : '';
+            const loreStr = loreResult.used ? ` [LoreCodex书库: 《${loreResult.corpusName}》/${loreResult.modeLabel}]` : '';
+            debugText += `=== 模式: ${isTemplateMode ? `${modeStr}模版生成` : (data.mode === 'refine' ? `${modeStr}润色` : `${modeStr}人设生成`)}${chatInferStr}${frameworkStr}${loreStr} ===\n`;
+            debugText += `=== API来源: ${apiConfig.apiSource || 'main'} | 流式: ${useStream} | 超时: ${timeoutSec}s ===\n`;
+            debugText += `=== 预设策略: ${uiStateCache.generationPreset === 'pure' ? '✨ 纯净模式 (Pure Mode)' : (uiStateCache.generationPreset === 'current' ? '跟随酒馆预设 (Default)' : uiStateCache.generationPreset)} ===\n\n`;
+            messages.forEach((msg, idx) => {
+                debugText += `[BLOCK ${idx + 1}: ${msg.role.toUpperCase()}]\n`;
+                if (Array.isArray(msg.content)) {
+                    const textParts = msg.content.filter(b => b.type === 'text').map(b => b.text);
+                    const hasImage = msg.content.some(b => b.type === 'image_url');
+                    debugText += `--- START ---\n${hasImage ? '[📷 User Avatar Image Attached]\n' : ''}${textParts.join('\n')}\n--- END ---\n\n`;
+                } else {
+                    debugText += `--- START ---\n${msg.content}\n--- END ---\n\n`;
+                }
+            });
+            const $debugArea = $('#pw-debug-preview');
+            if ($debugArea.length) $debugArea.val(debugText);
+        };
+
+        // Collect selected avatar images (auto-enabled when any image is selected)
+        const avatarConf = uiStateCache.avatarRef || {};
+        const selectedAvatarImages = [];
+        if (!isTemplateMode && avatarConf.selectedIds && avatarConf.selectedIds.length > 0) {
+            for (const id of avatarConf.selectedIds) {
+                if (id === '__user_current__' && currentUserAvatarBase64) {
+                    selectedAvatarImages.push(currentUserAvatarBase64);
+                } else {
+                    const img = avatarImagesCache.find(i => i.id === id);
+                    if (img && img.base64) selectedAvatarImages.push(img.base64);
+                }
+            }
+        }
+
+        console.log(`[PW] Sending Prompt... Mode: ${isNpcMode ? 'NPC' : 'User'}, API: ${apiConfig.apiSource}, Framework: ${useLoreFramework}, LoreBook: ${loreResult.used}${selectedAvatarImages.length ? ` [+${selectedAvatarImages.length} images]` : ''}`);
+
         const promptArray = [];
         if (activeSystemPrompt) {
             promptArray.push({ role: 'system', content: activeSystemPrompt });
         }
-        if (wrappedWi && wrappedWi.trim().length > 0) promptArray.push({ role: 'system', content: wrappedWi });
+        if (wrappedWi && wrappedWi.trim().length > 0) {
+            promptArray.push({ role: 'system', content: wrappedWi });
+        }
+        if (loreResult.used && loreResult.promptBlock) {
+            promptArray.push({ role: 'system', content: loreResult.promptBlock });
+        }
 
         if (selectedAvatarImages.length > 0) {
             const lifecycleHint = `For lifecycle / timeline fields whose stage the character has NOT yet reached (e.g. a 24-year-old's "中年_35至今" / "老年" stage, an unborn descendant, a future plot beat), you MAY use a narrative-meaningful placeholder that EXPLICITLY states the reason, such as 「尚未发生（角色现年X岁，未达此阶段）」, 「未到该阶段」, or 「剧情尚未触及」 — this applies generically to ANY user template's time-locked fields. Bare "未知" / "N/A" without a contextual reason is still forbidden.`;
-            const avatarHint = isNpcMode
-                ? `[Reference Image(s): The above ${selectedAvatarImages.length > 1 ? 'images are' : 'image is'} provided as visual reference for the NPC character(s). Use them to FULLY populate appearance-related fields (hair, eyes, skin tone, face shape, build, typical outfit, age impression, etc.) — appearance fields MUST NOT remain blank. For all non-appearance fields, still output concrete, context-consistent values; the final YAML MUST have NO empty fields. ${lifecycleHint}]`
-                : `[User Avatar Image(s): The above ${selectedAvatarImages.length > 1 ? 'images are' : 'image is'} the user's avatar/profile pictures. Use them to FULLY populate appearance-related fields (hair, eyes, skin tone, face shape, build, typical outfit, age impression, etc.) — appearance fields MUST NOT remain blank. For fields not visible in the image, still produce reasonable, context-consistent values based on chat history, source materials, and the overall persona; the final YAML MUST have NO empty fields. ${lifecycleHint}]`;
+            const avatarHint = useLoreFramework
+                ? `【形象参考图片：以上 ${selectedAvatarImages.length} 张图片作为人物外貌参考，请将可见的外貌与气质细节自然融入档案，但不要凭空编造图中没有的背景事实。】`
+                : (isNpcMode
+                    ? `[Reference Image(s): The above ${selectedAvatarImages.length > 1 ? 'images are' : 'image is'} provided as visual reference for the NPC character(s). Use them to FULLY populate appearance-related fields (hair, eyes, skin tone, face shape, build, typical outfit, age impression, etc.) — appearance fields MUST NOT remain blank. For all non-appearance fields, still output concrete, context-consistent values; the final YAML MUST have NO empty fields. ${lifecycleHint}]`
+                    : `[User Avatar Image(s): The above ${selectedAvatarImages.length > 1 ? 'images are' : 'image is'} the user's avatar/profile pictures. Use them to FULLY populate appearance-related fields (hair, eyes, skin tone, face shape, build, typical outfit, age impression, etc.) — appearance fields MUST NOT remain blank. For fields not visible in the image, still produce reasonable, context-consistent values based on chat history, source materials, and the overall persona; the final YAML MUST have NO empty fields. ${lifecycleHint}]`);
             const contentBlocks = [];
             selectedAvatarImages.forEach(b64 => {
                 contentBlocks.push({ type: "image_url", image_url: { url: b64 } });
@@ -1093,197 +1246,84 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
         } else {
             promptArray.push({ role: 'user', content: userMessageContent });
         }
-        
-        const promptArrayNoPrefill = promptArray.map(m => ({ ...m }));
 
+        const promptArrayNoPrefill = promptArray.map(m => ({ ...m }));
         if (prefillContent) promptArray.push({ role: 'assistant', content: prefillContent });
 
         updateDebugView(promptArray);
 
         const doRequest = async (messages) => {
             if (apiConfig.apiSource === 'independent') {
-                let baseUrl = apiConfig.indepApiUrl.replace(/\/$/, '');
-                const isAnthropic = baseUrl.includes('anthropic.com') || baseUrl.includes('/v1/messages');
-
-                let url, headers, body;
-
-                if (isAnthropic) {
-                    baseUrl = baseUrl.replace(/\/v1\/messages$/, '').replace(/\/v1$/, '');
-                    url = `${baseUrl}/v1/messages`;
-
-                    const systemParts = messages.filter(m => m.role === 'system').map(m =>
-                        Array.isArray(m.content)
-                            ? (m.content.filter(b => b.type === 'text').map(b => b.text).join('\n') || '')
-                            : String(m.content ?? '')
-                    );
-                    const nonSystem = messages.filter(m => m.role !== 'system').map(m => {
-                        if (Array.isArray(m.content)) {
-                            const anthropicContent = m.content.map(block => {
-                                if (block.type === 'image_url' && block.image_url?.url) {
-                                    const dataUrl = block.image_url.url;
-                                    const match = dataUrl.match(/^data:(image\/\w+);base64,(.+)$/);
-                                    if (match) {
-                                        return { type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } };
-                                    }
-                                }
-                                if (block.type === 'text') return { type: 'text', text: block.text };
-                                return block;
-                            });
-                            return { ...m, content: anthropicContent };
-                        }
-                        return m;
-                    });
-
-                    headers = {
-                        'Content-Type': 'application/json',
-                        'x-api-key': apiConfig.indepApiKey,
-                        'anthropic-version': '2023-06-01'
-                    };
-                    // Anthropic 必填 max_tokens；按模型名自动挑安全值（Claude 3.5=8192, 3.7/4/4.5=32000, 3=4096）
-                    const anthropicMaxTokens = resolveMaxTokens(apiConfig.indepApiModel, true) || 8192;
-                    const anthropicPayload = {
-                        model: apiConfig.indepApiModel,
-                        system: systemParts.join('\n\n'),
-                        messages: nonSystem,
-                        max_tokens: anthropicMaxTokens,
-                        temperature: 1.00
-                    };
-                    if (useStream) anthropicPayload.stream = true;
-                    body = JSON.stringify(anthropicPayload);
-                } else {
-                    // OpenAI 兼容模式：支持原生 OpenAI / OpenRouter / DeepSeek / Groq / xAI /
-                    // Mistral / 01.AI / 本地 llama.cpp / 各类中转站 等
-                    if (baseUrl.endsWith('/chat/completions')) {
-                        baseUrl = baseUrl.replace(/\/chat\/completions$/, '');
-                    }
-                    url = `${baseUrl}/chat/completions`;
-
-                    headers = {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${apiConfig.indepApiKey}`
-                    };
-                    const payload = {
-                        model: apiConfig.indepApiModel,
-                        messages: messages,
-                        temperature: 1.00
-                    };
-                    // OpenAI 兼容：默认不发送 max_tokens，让服务端用模型默认最大值（长 YAML 不会被截断）
-                    // 仅当隐藏覆盖写了非 0 值时才发送
-                    const openaiMaxTokens = resolveMaxTokens(apiConfig.indepApiModel, false);
-                    if (openaiMaxTokens > 0) payload.max_tokens = openaiMaxTokens;
-                    if (useStream) {
-                        payload.stream = true;
-                        // OpenAI 流式建议顺便带上 usage
-                        payload.stream_options = { include_usage: false };
-                    }
-                    body = JSON.stringify(payload);
-                }
-
-                const res = await fetch(url, { method: 'POST', headers, body, signal: controller.signal });
-                
-                if (!res.ok) {
-                    let errText = await res.text();
-                    try {
-                        const errJson = JSON.parse(errText);
-                        if (errJson.error && errJson.error.message) errText = errJson.error.message;
-                    } catch (e) {}
-                    if (errText.length > 200) errText = errText.substring(0, 200) + "...";
-                    throw new Error(`API Error (${res.status}): ${errText}`);
-                }
-
-                // 流式路径：解析 SSE，返回拼接后的完整文本
-                if (useStream) {
-                    return await readSSEResponse(res, isAnthropic, null);
-                }
-
-                // 非流式路径：整体 JSON 解析（保留原逻辑）
-                const json = await res.json();
-                if (isAnthropic) {
-                    return json.content[0].text;
-                }
-                if (json.choices && json.choices[0]?.message?.content) {
-                    return json.choices[0].message.content;
-                }
-                if (json.content && json.content[0]?.text) {
-                    return json.content[0].text;
-                }
-                throw new Error("无法解析 API 返回格式");
-            } else {
-                if (window.TavernHelper && typeof window.TavernHelper.generateRaw === 'function') {
-                    // should_stream 让 TavernHelper 走流式管道，避免 Cloudflare / 酒馆 Node 后端
-                    // 在等完整响应时 504。generateRaw 内部会累积 token 后一次性返回完整字符串。
-                    return await window.TavernHelper.generateRaw({
-                        user_input: '', 
-                        ordered_prompts: messages,
-                        overrides: { 
-                            world_info_before: '', world_info_after: '', persona_description: '', 
-                            char_description: '', char_personality: '', scenario: '', dialogue_examples: '',
-                            chat_history: { prompts: [], with_depth_entries: false, author_note: '' }
-                        },
-                        injects: [], max_chat_history: 0,
-                        should_stream: useStream
-                    });
-                } else {
-                    throw new Error("ST版本过旧或未安装 TavernHelper");
-                }
+                const isAnthropic = isAnthropicEndpoint(apiConfig.indepApiUrl);
+                const maxTokens = resolveMaxTokens(apiConfig.indepApiModel, isAnthropic);
+                return await sendIndependentRequest({
+                    url: apiConfig.indepApiUrl,
+                    apiKey: apiConfig.indepApiKey,
+                    model: apiConfig.indepApiModel,
+                    messages,
+                    useStream,
+                    maxTokens,
+                    temperature: 1.0,
+                    signal: controller.signal,
+                });
             }
+            if (apiConfig.apiSource === 'st_profile') {
+                return await sendStProfileRequest({
+                    profileId: apiConfig.stProfileId,
+                    messages,
+                    maxTokens: 4096,
+                    useStream,
+                    signal: controller.signal,
+                    context: getContext(),
+                });
+            }
+            return await sendMainApiRequest({
+                messages,
+                useStream,
+                prefillContent,
+                tavernHelper: window.TavernHelper || null,
+                context: getContext(),
+            });
         };
 
+        let responseContent = "";
         try {
             responseContent = await doRequest(promptArray);
         } catch (err) {
-            // 分类：
-            //   1) 我们自己触发的超时（timedOutBySelf）—— 明确提示超时 + 指引，不做自动重试（再试也一样超时）
-            //   2) 其它 AbortError / 网络层错误（TypeError: Failed to fetch 等）—— 给出网络层原因
-            //   3) 400 / Bad Request + 有 prefill —— 去掉 prefill 重试（原有兼容逻辑）
-            //   4) 其它 —— 原样抛出
-            const errStr = (err && (err.message || err.toString()) || '').toString();
+            const errStr = formatApiError(err, { timeoutSec, timedOutBySelf });
             const errLower = errStr.toLowerCase();
-            const isAbort = err && (err.name === 'AbortError' || errLower.includes('abort'));
-            const isNetwork = err && (err.name === 'TypeError' || errLower.includes('failed to fetch') || errLower.includes('networkerror'));
-            const isBadRequest = errLower.includes('400') || errLower.includes('bad request') || errLower.includes('invalid');
+            const isBadRequest = errLower.includes('400') || errLower.includes('bad request') || errLower.includes('invalid') || errLower.includes('prefill');
 
-            if (timedOutBySelf || (isAbort && controller.signal.aborted)) {
-                throw new Error(`请求超时 (${timeoutSec}s)：第三方 / Claude 中转站响应过慢。可在「API 设置 → 请求超时」里调大该值（建议 300~600 秒），或检查中转站 / 网络稳定性。`);
+            if (timedOutBySelf || (err && err.name === 'AbortError' && controller.signal.aborted)) {
+                throw new Error(formatApiError(err, { timeoutSec, timedOutBySelf: true }));
             }
 
             if (prefillContent && isBadRequest) {
                 console.warn("[PW] Generation failed (400/Bad Request), retrying without prefill...", err);
-                toastr.info("API 返回 400 错误 (可能是 Gemini 等模型不支持 Prefill)，正在尝试兼容模式重试...");
+                toastr.info("接口返回 400（可能不支持 Prefill），正在自动切换兼容模式重试...");
                 responseContent = await doRequest(promptArrayNoPrefill);
-            } else if (isNetwork) {
-                throw new Error(`网络请求失败：${errStr}。请检查中转站地址、API Key、网络连通性（梯子 / 公司网络代理等可能拦截）。`);
             } else {
-                throw err;
+                throw new Error(errStr);
             }
         }
 
+        if (!responseContent || !String(responseContent).trim()) {
+            throw new Error("接口返回为空，请检查模型配置或稍后重试。");
+        }
+        lastRawResponse = String(responseContent);
+
+        const cleaned = useLoreFramework
+            ? cleanFrameworkOutput(lastRawResponse)
+            : cleanYamlOutput(lastRawResponse, prefillContent);
+
+        return cleaned || lastRawResponse.trim();
     } catch (e) {
         console.error("[PW] 生成错误:", e);
-        throw e;
-    } finally { 
-        clearTimeout(timeoutId); 
+        throw new Error(formatApiError(e, { timeoutSec, timedOutBySelf }));
+    } finally {
+        clearTimeout(timeoutId);
+        setLoreStatus('');
     }
-    
-    if (!responseContent) throw new Error("API 返回为空 (Empty Response)");
-    lastRawResponse = responseContent;
-
-    const yamlRegex = /```(?:yaml)?\n([\s\S]*?)```/i;
-    const match = responseContent.match(yamlRegex);
-    
-    if (match && match[1]) {
-        responseContent = match[1].trim(); 
-    } else {
-        if (prefillContent && !responseContent.startsWith(prefillContent) && !responseContent.startsWith("```yaml")) {
-            const trimRes = responseContent.trim();
-            if (!trimRes.startsWith("```yaml") && (trimRes.startsWith("姓名") || trimRes.startsWith("  姓名") || trimRes.startsWith("基本信息"))) {
-                 responseContent = prefillContent + responseContent;
-            }
-        }
-        responseContent = responseContent.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/, '').trim();
-    }
-
-    return responseContent;
 }
 
 // ============================================================================
@@ -1364,8 +1404,8 @@ function loadData() {
     }
     try { wiSelectionCache = JSON.parse(localStorage.getItem(STORAGE_KEY_WI_STATE)) || {}; } catch { wiSelectionCache = {}; }
     
-    // [Updated] Load UI State with Preset info + chatHistory config
-    const defaultUiState = { templateExpanded: true, theme: 'style.css', generationMode: 'user', generationPreset: 'current', avatarRef: { enabled: false, selectedIds: [] }, chatHistory: { enabled: false, preset: '20', floorFrom: '', floorTo: '', excludeTags: [], includeTags: [] } };
+    // [Updated] Load UI State with Preset info + chatHistory + loreCodex config
+    const defaultUiState = { templateExpanded: true, theme: 'style.css', generationMode: 'user', generationPreset: 'current', avatarRef: { enabled: false, selectedIds: [] }, chatHistory: { enabled: false, preset: '20', floorFrom: '', floorTo: '', excludeTags: [], includeTags: [] }, loreCodex: { ...DEFAULT_LORECODEX_CONFIG } };
     try {
         uiStateCache = JSON.parse(localStorage.getItem(STORAGE_KEY_UI_STATE)) || defaultUiState;
         if (!uiStateCache.chatHistory) uiStateCache.chatHistory = { enabled: false, preset: '20', floorFrom: '', floorTo: '', excludeTags: [], includeTags: [] };
@@ -1374,6 +1414,7 @@ function loadData() {
         } else if (!Array.isArray(uiStateCache.avatarRef.selectedIds)) {
             uiStateCache.avatarRef.selectedIds = [];
         }
+        uiStateCache.loreCodex = normalizeLoreCodexConfig(uiStateCache.loreCodex);
     } catch { uiStateCache = defaultUiState; }
     
     try { avatarImagesCache = JSON.parse(localStorage.getItem(STORAGE_KEY_AVATAR_IMAGES)) || []; } catch { avatarImagesCache = []; }
@@ -1532,105 +1573,7 @@ function resolveMaxTokens(modelName, isAnthropic) {
     return 0;
 }
 
-// SSE 流式响应解析。兼容：
-//   - OpenAI 兼容：`data: {"choices":[{"delta":{"content":"..."}}]}` / `data: [DONE]`
-//   - Anthropic  ：`event: content_block_delta` + `data: {"delta":{"type":"text_delta","text":"..."}}`
-//   - 忽略 ping / 心跳 / 空 event，对不完整 JSON 静默跳过
-// 每收到 chunk 就回调 onDelta(text) 供 UI 渐进显示（目前 Persona Weaver 不用，留做扩展）。
-async function readSSEResponse(res, isAnthropic, onDelta) {
-    if (!res.body || !res.body.getReader) {
-        const text = await res.text();
-        throw new Error("当前浏览器不支持 Fetch 流式读取，无法解析流式响应。请关闭『流式输出』再试。原始返回前 200 字: " + text.slice(0, 200));
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-    let fullText = '';
-    let sawAnyDelta = false;
-
-    const processEvent = (event) => {
-        const lines = event.split('\n');
-        for (const rawLine of lines) {
-            const line = rawLine.replace(/\r$/, '');
-            if (!line.startsWith('data:')) continue;
-            const dataStr = line.substring(5).trim();
-            if (!dataStr || dataStr === '[DONE]') continue;
-            let json;
-            try { json = JSON.parse(dataStr); } catch { continue; }
-
-            let piece = '';
-            if (isAnthropic) {
-                // content_block_delta: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"..."}}
-                if (json.type === 'content_block_delta' && json.delta) {
-                    if (json.delta.type === 'text_delta' && typeof json.delta.text === 'string') {
-                        piece = json.delta.text;
-                    } else if (typeof json.delta.text === 'string') {
-                        piece = json.delta.text;
-                    }
-                }
-                // 有些中转站直接包 message_delta.delta.text
-                else if (json.type === 'message_delta' && json.delta && typeof json.delta.text === 'string') {
-                    piece = json.delta.text;
-                }
-                // 有些把文本放在 completion 字段
-                else if (typeof json.completion === 'string') {
-                    piece = json.completion;
-                }
-                // 错误帧
-                else if (json.type === 'error' && json.error) {
-                    throw new Error(`Anthropic 流式错误: ${json.error.message || JSON.stringify(json.error)}`);
-                }
-            } else {
-                // OpenAI 兼容
-                const choices = json.choices;
-                if (Array.isArray(choices) && choices[0]) {
-                    const delta = choices[0].delta || choices[0].message || {};
-                    if (typeof delta.content === 'string') {
-                        piece = delta.content;
-                    } else if (Array.isArray(delta.content)) {
-                        // 有些兼容实现用数组：[{type:'text', text:'...'}]
-                        piece = delta.content.map(b => (b && typeof b.text === 'string') ? b.text : '').join('');
-                    }
-                }
-                // 错误帧（部分中转站在 stream 里塞 error 对象）
-                if (json.error && (json.error.message || typeof json.error === 'string')) {
-                    throw new Error(`API 流式错误: ${json.error.message || json.error}`);
-                }
-            }
-            if (piece) {
-                fullText += piece;
-                sawAnyDelta = true;
-                if (typeof onDelta === 'function') { try { onDelta(piece); } catch {} }
-            }
-        }
-    };
-
-    while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        // SSE 事件以空行分隔，同时兼容 \r\n\r\n
-        let idx;
-        while (true) {
-            const a = buffer.indexOf('\n\n');
-            const b = buffer.indexOf('\r\n\r\n');
-            if (a === -1 && b === -1) break;
-            idx = (a === -1) ? b : (b === -1 ? a : Math.min(a, b));
-            const sep = (idx === b) ? 4 : 2;
-            const event = buffer.substring(0, idx);
-            buffer = buffer.substring(idx + sep);
-            if (event.trim().length > 0) processEvent(event);
-        }
-    }
-    // 尾巴可能没有空行结束，补处理一次
-    buffer += decoder.decode();
-    if (buffer.trim().length > 0) processEvent(buffer);
-
-    if (!fullText && !sawAnyDelta) {
-        throw new Error("流式响应为空（可能被反代吞掉或模型未返回文本）。可尝试关闭『流式输出』切回非流式模式。");
-    }
-    return fullText;
-}
+// SSE 流式解析已提取至 ./api-client.js (readSSEResponse)
 
 function saveAvatarImages() { safeLocalStorageSet(STORAGE_KEY_AVATAR_IMAGES, JSON.stringify(avatarImagesCache)); }
 function generateId() { return Date.now().toString(36) + Math.random().toString(36).substr(2, 5); }
@@ -1658,15 +1601,27 @@ function compressImage(base64, maxSize = 512, quality = 0.7) {
 
 async function forceSavePersona(name, description) {
     const context = getContext();
-    if (!context.powerUserSettings.personas) context.powerUserSettings.personas = {};
-    context.powerUserSettings.personas[name] = description;
-    context.powerUserSettings.persona_selected = name;
-    const $nameInput = $('#your_name');
+    const pus = context?.powerUserSettings;
+    if (pus) {
+        pus.persona_description = description;
+        const avatarId = (typeof window !== 'undefined' && window.user_avatar)
+            || $('#user_avatar_block .avatar-container.selected').attr('data-avatar-id')
+            || '';
+        if (avatarId && pus.persona_descriptions && typeof pus.persona_descriptions === 'object') {
+            if (!pus.persona_descriptions[avatarId] || typeof pus.persona_descriptions[avatarId] !== 'object') {
+                pus.persona_descriptions[avatarId] = { description };
+            } else {
+                pus.persona_descriptions[avatarId].description = description;
+            }
+        } else if (!pus.persona_descriptions) {
+            // Legacy ST fallback only when persona_descriptions does not exist
+            if (!pus.personas) pus.personas = {};
+            pus.personas[name] = description;
+            pus.persona_selected = name;
+        }
+    }
     const $descInput = $('#persona_description');
-    if ($nameInput.length) $nameInput.val(name).trigger('input').trigger('change');
     if ($descInput.length) $descInput.val(description).trigger('input').trigger('change');
-    const $h5Name = $('h5#your_name');
-    if ($h5Name.length) $h5Name.text(name);
     await saveSettingsDebounced();
     return true;
 }
@@ -1831,6 +1786,29 @@ async function getWorldBookEntries(bookName) {
             }));
         } catch (e) { }
     }
+    // Native SillyTavern World Info fallback when TavernHelper is not installed
+    try {
+        const res = await fetch('/api/worldinfo/get', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ name: bookName }),
+        });
+        if (res.ok) {
+            const data = await res.json();
+            const entriesObj = data?.entries || {};
+            return Object.values(entriesObj).map(e => ({
+                uid: e.uid,
+                displayName: e.comment || (Array.isArray(e.key) ? e.key.join(', ') : (e.key || '')) || "无标题",
+                content: e.content || "",
+                enabled: !e.disable,
+                depth: (e.depth !== undefined && e.depth !== null) ? e.depth : 0,
+                position: e.position !== undefined ? e.position : 0,
+                filterCode: getPosFilterCode(e.position),
+            }));
+        }
+    } catch (e) {
+        console.warn(`[PW] Native worldinfo fetch failed for ${bookName}:`, e);
+    }
     return [];
 }
 
@@ -1953,15 +1931,17 @@ async function openCreatorPopup() {
 
     const config = { ...defaultSettings, ...extension_settings[extensionName], ...savedState.localConfig };
 
-    let currentName = $('.persona_name').first().text().trim();
-    if (!currentName) currentName = $('h5#your_name').text().trim();
-    if (!currentName) currentName = context.powerUserSettings?.persona_selected || "User";
+    const currentName = getActiveUserName();
 
     const isNpc = uiStateCache.generationMode === 'npc';
     const chatHistEnabled = uiStateCache.chatHistory && uiStateCache.chatHistory.enabled;
+    const loreConf = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+    uiStateCache.loreCodex = loreConf;
+    const loreAnyOn = loreConf.enabled || loreConf.useFramework;
+    const loreModeInfo = LORE_MODES[loreConf.mode] || LORE_MODES.fanfic_user_oc;
     const activeData = isNpc ? npcContext : userContext;
     
-    const charName = getContext().characters[getContext().characterId]?.name || "None";
+    const charName = getContext().characters?.[getContext().characterId]?.name || "None";
     
     const newBadge = `<span id="pw-new-badge" title="点击查看更新" style="display:none; cursor:pointer; color:#ff4444; font-size:0.6em; font-weight:bold; vertical-align: super; margin-left: 2px;">NEW</span>`;
     const headerTitle = `${TEXT.PANEL_TITLE}${newBadge}<span class="pw-header-subtitle">User:${currentName} & Char:${charName}</span>`;
@@ -2069,6 +2049,56 @@ async function openCreatorPopup() {
                     <span id="pw-chat-infer-summary" class="pw-context-row-hint">${chatHistEnabled ? (uiStateCache.chatHistory.preset === 'all' ? '全部' : '最近' + (uiStateCache.chatHistory.preset || '10') + '条') : '未启用'}</span>
                     <span id="pw-chat-token-badge" class="pw-chat-token-badge" style="display:none;"></span>
                 </span>
+            </div>
+
+            <!-- LoreCodex 同人框架与原著书库联动 -->
+            <div class="pw-lorecodex-section ${loreAnyOn ? 'active' : ''}" id="pw-lorecodex-section">
+                <div class="pw-lorecodex-header" id="pw-lorecodex-row">
+                    <span class="pw-context-row-label">同人创作与原著书库</span>
+                    <div class="pw-lorecodex-toggles">
+                        <label class="pw-lorecodex-switch" title="套用 LoreCodex 同人扮演框架（始终由本插件所选模型撰写，不消耗书库模型）">
+                            <input type="checkbox" id="pw-lorecodex-framework-toggle" ${loreConf.useFramework ? 'checked' : ''}>
+                            <span>套用同人框架</span>
+                        </label>
+                        <label class="pw-lorecodex-switch" title="开启后调用 LoreCodex 检索原著世界观与人物资料；关闭时零开销、不触发任何书库检索">
+                            <input type="checkbox" id="pw-lorecodex-toggle" ${loreConf.enabled ? 'checked' : ''}>
+                            <span>联动 LoreCodex 原著书库</span>
+                        </label>
+                    </div>
+                </div>
+                <div id="pw-lorecodex-panel" class="pw-lorecodex-panel" style="display:${loreAnyOn ? 'flex' : 'none'};">
+                    <div class="pw-lorecodex-field">
+                        <label for="pw-lorecodex-mode">创作模式</label>
+                        <select id="pw-lorecodex-mode" class="pw-input pw-lorecodex-input">
+                            <option value="fanfic_user_oc" ${loreConf.mode === 'fanfic_user_oc' ? 'selected' : ''}>同人主角原创人设</option>
+                            <option value="fanfic_creation" ${loreConf.mode === 'fanfic_creation' ? 'selected' : ''}>同人角色/设定创作</option>
+                            <option value="inspiration_oc" ${loreConf.mode === 'inspiration_oc' ? 'selected' : ''}>仅借名作灵感做原创</option>
+                        </select>
+                    </div>
+                    <div id="pw-lorecodex-mode-hint" class="pw-lorecodex-hint">${loreModeInfo.hint}</div>
+                    <div id="pw-lorecodex-book-opts" style="display:${loreConf.enabled ? 'flex' : 'none'}; flex-direction:column; gap:6px;">
+                        <div class="pw-lorecodex-field">
+                            <label for="pw-lorecodex-corpus">选择原著书库</label>
+                            <div style="flex:1; display:flex; gap:6px; min-width:0;">
+                                <select id="pw-lorecodex-corpus" class="pw-input pw-lorecodex-input" style="flex:1; min-width:0;">
+                                    <option value="${_esc(loreConf.corpusId)}">${loreConf.corpusId ? _esc(loreConf.corpusId) : '-- 跟随 LoreCodex 当前书库 --'}</option>
+                                </select>
+                                <button type="button" id="pw-lorecodex-refresh" class="pw-mini-btn" title="刷新 LoreCodex 书库列表" style="white-space:nowrap;">
+                                    <i class="fa-solid fa-rotate-right"></i> 刷新书库
+                                </button>
+                            </div>
+                        </div>
+                        <div class="pw-lorecodex-field">
+                            <label for="pw-lorecodex-keywords">检索关键词 / 关注人物</label>
+                            <input type="text" id="pw-lorecodex-keywords" class="pw-input pw-lorecodex-input" value="${_esc(loreConf.focusKeywords)}" placeholder="选填，如：特定组织、人物名、时代事件...">
+                        </div>
+                        <div class="pw-lorecodex-field" id="pw-lorecodex-order-row" style="display:${loreConf.mode === 'inspiration_oc' ? 'none' : 'flex'};">
+                            <label for="pw-lorecodex-order">当前故事进度</label>
+                            <input type="number" id="pw-lorecodex-order" class="pw-input pw-lorecodex-input" min="0" step="1" value="${_esc(loreConf.currentOrder)}" placeholder="选填，留空则跟随 LoreCodex 设置">
+                        </div>
+                    </div>
+                    <div id="pw-lorecodex-status" class="pw-lorecodex-status" style="display:none;"></div>
+                </div>
             </div>
 
             <textarea id="pw-request" class="pw-textarea pw-auto-height" placeholder="在此输入要求，或点击上方模版块插入参考结构（无需全部填满）...">${activeData.request}</textarea>
@@ -2250,8 +2280,30 @@ async function openCreatorPopup() {
     <div id="pw-view-api" class="pw-view">
         <div class="pw-scroll-area">
             <div class="pw-card-section">
-                <div class="pw-row"><label>API 来源</label><select id="pw-api-source" class="pw-input" style="flex:1;"><option value="main" ${config.apiSource === 'main' ? 'selected' : ''}>主 API</option><option value="independent" ${config.apiSource === 'independent' ? 'selected' : ''}>独立 API</option></select></div>
-                <div id="pw-indep-settings" style="display:${config.apiSource === 'independent' ? 'flex' : 'none'}; flex-direction:column; gap:15px; margin-top:8px;">
+                <div class="pw-row">
+                    <label>API 来源</label>
+                    <select id="pw-api-source" class="pw-input" style="flex:1;">
+                        <option value="main" ${config.apiSource === 'main' ? 'selected' : ''}>主 API（酒馆当前模型）</option>
+                        <option value="st_profile" ${config.apiSource === 'st_profile' ? 'selected' : ''}>酒馆连接配置（免跨域）</option>
+                        <option value="independent" ${config.apiSource === 'independent' ? 'selected' : ''}>独立 API（自定义地址）</option>
+                    </select>
+                </div>
+
+                <!-- 酒馆连接配置（通过 SillyTavern 后端转发，彻底避免浏览器 CORS 跨域错误） -->
+                <div id="pw-st-profile-settings" style="display:${config.apiSource === 'st_profile' ? 'flex' : 'none'}; flex-direction:column; gap:10px; margin-top:8px;">
+                    <div class="pw-row">
+                        <label>连接配置</label>
+                        <div style="flex:1; display:flex; gap:5px; width:100%; min-width:0;">
+                            <select id="pw-st-profile-select" class="pw-select" style="flex:1;"></select>
+                            <button id="pw-st-profile-refresh" class="pw-btn primary" title="刷新酒馆连接配置列表" style="width:auto; padding:6px 10px;"><i class="fa-solid fa-rotate-right"></i></button>
+                        </div>
+                    </div>
+                    <div style="font-size:0.8em; opacity:0.75; line-height:1.45;">
+                        使用 SillyTavern 内置「连接配置」经酒馆后端转发请求，无需担心浏览器跨域（CORS）限制。
+                    </div>
+                </div>
+
+                <div id="pw-indep-settings" style="display:${config.apiSource === 'independent' ? 'flex' : 'none'}; flex-direction:column; gap:12px; margin-top:8px;">
                     
                     <!-- 选择预设 -->
                     <div class="pw-row" style="padding-bottom: 12px; border-bottom: 1px dashed var(--SmartThemeBorderColor);">
@@ -2264,28 +2316,36 @@ async function openCreatorPopup() {
                     </div>
 
                     <!-- 配置编辑表单 -->
-                    <div class="pw-row"><label>配置命名</label><input type="text" id="pw-api-profile-name" class="pw-input" value="${initialProfileName}" style="flex:1;" placeholder="例如: OpenAI, Claude..."></div>
-                    <div class="pw-row"><label>URL</label><input type="text" id="pw-api-url" class="pw-input" value="${config.indepApiUrl}" style="flex:1;" placeholder="http://.../v1"></div>
-                    <div class="pw-row"><label>Key</label><input type="password" id="pw-api-key" class="pw-input" value="${config.indepApiKey}" style="flex:1;"></div>
+                    <div class="pw-row"><label>配置命名</label><input type="text" id="pw-api-profile-name" class="pw-input" value="${_esc(initialProfileName)}" style="flex:1;" placeholder="例如: OpenAI, Claude, DeepSeek..."></div>
+                    <div class="pw-row"><label>URL</label><input type="text" id="pw-api-url" class="pw-input" value="${_esc(config.indepApiUrl)}" style="flex:1;" placeholder="https://api.openai.com/v1"></div>
+                    <div class="pw-row"><label>Key</label><input type="password" id="pw-api-key" class="pw-input" value="${_esc(config.indepApiKey)}" style="flex:1;" placeholder="本地模型可留空"></div>
                     <div class="pw-row"><label>Model</label>
                         <div style="flex:1; display:flex; gap:5px; width:100%; min-width: 0;">
-                            <select id="pw-api-model-select" class="pw-select" style="flex:1;"><option value="${config.indepApiModel}">${config.indepApiModel}</option></select>
+                            <select id="pw-api-model-select" class="pw-select" style="flex:1;"><option value="${_esc(config.indepApiModel)}">${_esc(config.indepApiModel)}</option></select>
                             <button id="pw-api-fetch" class="pw-btn primary pw-api-fetch-btn" title="刷新模型列表" style="width:auto;"><i class="fa-solid fa-sync"></i></button>
                             <button id="pw-api-test" class="pw-btn primary" style="width:auto;" title="测试连接"><i class="fa-solid fa-plug"></i></button>
                         </div>
                     </div>
                     <div class="pw-row">
-                        <label title="单次请求最长等待时间。Claude / 第三方中转站输出长 YAML 常需 2~5 分钟，默认 300 秒。超时后会提示而不再静默失败。">请求超时 (秒)</label>
+                        <label title="当接口不支持拉取模型列表或需要手填模型名时，可直接在此输入">手动模型名</label>
+                        <input type="text" id="pw-api-model-manual" class="pw-input" value="${_esc(config.indepApiModel)}" style="flex:1;" placeholder="直接输入模型名（与上方下拉框自动同步）">
+                    </div>
+                </div>
+
+                <!-- 通用请求参数 -->
+                <div style="display:flex; flex-direction:column; gap:10px; margin-top:12px; padding-top:12px; border-top:1px dashed var(--SmartThemeBorderColor);">
+                    <div class="pw-row">
+                        <label title="单次请求最长等待时间。输出长人设常需 2~5 分钟，默认 300 秒。">请求超时 (秒)</label>
                         <input type="number" id="pw-indep-timeout" class="pw-input" min="30" max="1800" step="10"
                             value="${Number(config.indepTimeout) > 0 ? Number(config.indepTimeout) : 300}"
                             style="flex:1;" placeholder="300">
                     </div>
                     <div class="pw-row">
-                        <label title="开启后以 SSE 流式方式接收响应，避免 Cloudflare / 酒馆后端 / 中转站在等待完整响应时返回 504 Gateway Timeout。此开关同时作用于独立 API 和主 API。">流式输出</label>
+                        <label title="开启后以流式方式接收响应，避免反代或酒馆后端在等待完整响应时返回 504 超时。">流式输出</label>
                         <div style="flex:1; display:flex; align-items:center; gap:8px;">
                             <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
                                 <input type="checkbox" id="pw-indep-stream" ${config.indepStream !== false ? 'checked' : ''}>
-                                <span style="opacity:0.85;">启用 (推荐，避免 504)</span>
+                                <span style="opacity:0.85;">启用（推荐，避免 504 超时）</span>
                             </label>
                         </div>
                     </div>
@@ -2482,6 +2542,10 @@ async function openCreatorPopup() {
     autoBindGreetings(); 
     renderThemeOptions(); 
     renderApiProfiles();
+    renderStConnectionProfiles(config.stProfileId || '');
+    if (loreConf.enabled) {
+        refreshLoreCodexCorporaUi(false);
+    }
     
 const savedTheme = uiStateCache.theme || 'style.css';
     if (savedTheme === 'style.css' || savedTheme === 'Cozy_Fox.css') {
@@ -2672,6 +2736,7 @@ function bindEvents() {
         $('#pw-api-url').val('').focus(); // 自动聚焦 URL 框方便输入
         $('#pw-api-key').val('');
         $('#pw-api-model-select').empty().append('<option value="">请填写URL和Key后获取</option>');
+        $('#pw-api-model-manual').val('');
         
         toastr.success("已创建空白配置，修改将自动保存");
     });
@@ -2698,9 +2763,10 @@ function bindEvents() {
                 $('#pw-api-key').val(prof.key);
                 
                 if ($('#pw-api-model-select option[value="'+prof.model+'"]').length === 0 && prof.model) {
-                    $('#pw-api-model-select').append(`<option value="${prof.model}">${prof.model}</option>`);
+                    $('#pw-api-model-select').append(`<option value="${_esc(prof.model)}">${_esc(prof.model)}</option>`);
                 }
                 $('#pw-api-model-select').val(prof.model);
+                $('#pw-api-model-manual').val(prof.model || '');
 
                 lc.activeApiProfileId = activeId;
                 lc.indepApiUrl = prof.url;
@@ -2925,6 +2991,7 @@ function bindEvents() {
             if (sel.avatars)  { exportData.avatars = avatarImagesCache || []; parts.push(`${exportData.avatars.length} 头像`); }
             if (sel.history)  { exportData.history = historyCache || []; parts.push(`${exportData.history.length} 存档`); }
             if (sel.prompts)  { try { exportData.prompts = JSON.parse(localStorage.getItem(STORAGE_KEY_PROMPTS)); } catch {} parts.push('Prompt'); }
+            if (sel.apiConfig) { exportData.apiConfig = loadState().localConfig || {}; parts.push('API配置'); }
             if (sel.themes)   { exportData.themes = customThemes || {}; parts.push('主题'); }
             const blob = new Blob([JSON.stringify(exportData)], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
@@ -2966,6 +3033,13 @@ function bindEvents() {
                 if (sel.prompts && data.prompts) {
                     safeLocalStorageSet(STORAGE_KEY_PROMPTS, JSON.stringify(data.prompts));
                     parts.push('Prompt');
+                }
+                if (sel.apiConfig && data.apiConfig && typeof data.apiConfig === 'object') {
+                    const st = loadState();
+                    st.localConfig = { ...(st.localConfig || {}), ...data.apiConfig };
+                    saveState(st);
+                    renderApiProfiles();
+                    parts.push('API配置');
                 }
                 if (sel.themes && data.themes && Object.keys(data.themes).length) {
                     Object.assign(customThemes, data.themes);
@@ -3065,7 +3139,7 @@ function bindEvents() {
             $('#pw-request').attr('placeholder', '输入模版需求，如：添加修仙相关属性、简化外貌字段...');
             $('#pw-btn-gen').html('<i class="fa-solid fa-wand-magic-sparkles"></i> 生成模版');
             $('#pw-btn-apply-template').show();
-            $('#pw-avatar-ref-row, #pw-chat-infer-row').slideUp(200);
+            $('#pw-avatar-ref-row, #pw-chat-infer-row, #pw-lorecodex-section').slideUp(200);
         } else {
             $('#pw-template-editor').hide();
             $('#pw-template-chips').css('display', 'flex');
@@ -3074,7 +3148,7 @@ function bindEvents() {
             $('#pw-request').attr('placeholder', '在此输入要求，或点击上方模版块插入参考结构（无需全部填满）...');
             $('#pw-btn-gen').html(`<i class="fa-solid fa-wand-magic-sparkles"></i> ${isNpc ? '生成 NPC 设定' : '生成 User 设定'}`);
             $('#pw-btn-apply-template').hide();
-            $('#pw-avatar-ref-row, #pw-chat-infer-row').slideDown(200);
+            $('#pw-avatar-ref-row, #pw-chat-infer-row, #pw-lorecodex-section').slideDown(200);
         }
     });
 
@@ -3345,15 +3419,16 @@ function bindEvents() {
                 let currentLc = currentSaved.localConfig || {};
 
                 currentLc.apiSource = $('#pw-api-source').val();
-                currentLc.indepApiUrl = $('#pw-api-url').val();
-                currentLc.indepApiKey = $('#pw-api-key').val();
-                currentLc.indepApiModel = $('#pw-api-model-select').val() || $('#pw-api-model').val();
+                currentLc.stProfileId = $('#pw-st-profile-select').val() || '';
+                currentLc.indepApiUrl = String($('#pw-api-url').val() || '').trim();
+                currentLc.indepApiKey = String($('#pw-api-key').val() || '').trim();
+                currentLc.indepApiModel = getResolvedIndepModel();
                 const timeoutInput = parseInt($('#pw-indep-timeout').val(), 10);
                 if (timeoutInput > 0) currentLc.indepTimeout = Math.min(1800, Math.max(30, timeoutInput));
                 const $streamEl = $('#pw-indep-stream');
                 if ($streamEl.length) currentLc.indepStream = $streamEl.prop('checked');
                 // max_tokens 现在由 resolveMaxTokens() 按模型名自动推断，不再有 UI 可配置
-                currentLc.extraBooks = window.pwExtraBooks ||[];
+                currentLc.extraBooks = window.pwExtraBooks || [];
 
                 // --- 自动热保存至当前选中配置 ---
                 const activeId = $('#pw-api-profile-select').val();
@@ -3482,7 +3557,8 @@ function bindEvents() {
 
         try {
             const contextData = await collectContextData();
-            const modelVal = $('#pw-api-source').val() === 'independent' ? $('#pw-api-model-select').val() : null;
+            const apiSourceVal = $('#pw-api-source').val();
+            const modelVal = apiSourceVal === 'independent' ? getResolvedIndepModel() : null;
             const isTemplateRefine = isEditingTemplate;
             const config = {
                 mode: 'refine', 
@@ -3490,7 +3566,8 @@ function bindEvents() {
                 currentText: oldText, 
                 wiText: contextData.wi,           
                 greetingsText: isTemplateRefine ? '' : contextData.greetings,
-                apiSource: $('#pw-api-source').val(), 
+                apiSource: apiSourceVal,
+                stProfileId: $('#pw-st-profile-select').val() || '',
                 indepApiUrl: $('#pw-api-url').val(),
                 indepApiKey: $('#pw-api-key').val(), 
                 indepApiModel: modelVal
@@ -3506,7 +3583,7 @@ function bindEvents() {
             $('#pw-refine-input').val(''); // 清空输入框
         } catch (e) { 
             console.error(e);
-            toastr.error((chatInferOn ? "更新" : "润色") + "失败: " + e.message); 
+            toastr.error((chatInferOn ? "更新" : "润色") + "失败: " + formatApiError(e)); 
         } finally { 
             $btn.removeClass('fa-spinner fa-spin').addClass(chatInferOn ? 'fa-rotate' : 'fa-magic');
             isProcessing = false;
@@ -3532,7 +3609,8 @@ function bindEvents() {
 
         try {
             const contextData = await collectContextData();
-            const modelVal = $('#pw-api-source').val() === 'independent' ? $('#pw-api-model-select').val() : null;
+            const apiSourceVal = $('#pw-api-source').val();
+            const modelVal = apiSourceVal === 'independent' ? getResolvedIndepModel() : null;
             const isTemplateRefine = isEditingTemplate;
             const config = {
                 mode: 'refine', 
@@ -3540,7 +3618,8 @@ function bindEvents() {
                 currentText: oldText, 
                 wiText: contextData.wi,           
                 greetingsText: isTemplateRefine ? '' : contextData.greetings,
-                apiSource: $('#pw-api-source').val(), 
+                apiSource: apiSourceVal,
+                stProfileId: $('#pw-st-profile-select').val() || '',
                 indepApiUrl: $('#pw-api-url').val(),
                 indepApiKey: $('#pw-api-key').val(), 
                 indepApiModel: modelVal
@@ -3555,7 +3634,7 @@ function bindEvents() {
 
         } catch (e) {
             console.error(e);
-            toastr.error("重Roll失败: " + e.message);
+            toastr.error("重Roll失败: " + formatApiError(e));
         } finally {
             $btn.html(originalHtml);
             isProcessing = false;
@@ -3598,7 +3677,8 @@ function bindEvents() {
 
         try {
             const contextData = await collectContextData();
-            const modelVal = $('#pw-api-source').val() === 'independent' ? $('#pw-api-model-select').val() : null;
+            const apiSourceVal = $('#pw-api-source').val();
+            const modelVal = apiSourceVal === 'independent' ? getResolvedIndepModel() : null;
             const existingResult = chatInferOn ? ($('#pw-result-text').data('prev-result') || '') : '';
             const config = {
                 mode: 'initial', 
@@ -3606,7 +3686,8 @@ function bindEvents() {
                 currentText: existingResult,
                 wiText: contextData.wi,
                 greetingsText: isTemplateGen ? '' : contextData.greetings,
-                apiSource: $('#pw-api-source').val(), 
+                apiSource: apiSourceVal,
+                stProfileId: $('#pw-st-profile-select').val() || '',
                 indepApiUrl: $('#pw-api-url').val(),
                 indepApiKey: $('#pw-api-key').val(), 
                 indepApiModel: modelVal
@@ -3622,7 +3703,7 @@ function bindEvents() {
             $('#pw-result-text').trigger('input');
         } catch (e) { 
             console.error(e);
-            toastr.error(e.message); 
+            toastr.error(formatApiError(e)); 
         } finally { 
             const isNpc = uiStateCache.generationMode === 'npc';
             if (isTemplateGen) {
@@ -3816,93 +3897,161 @@ function bindEvents() {
         });
     });
 
-    $(document).on('change.pw', '#pw-api-source', function () { $('#pw-indep-settings').toggle($(this).val() === 'independent'); });
+    $(document).on('change.pw', '#pw-api-source', function () {
+        const val = $(this).val();
+        $('#pw-indep-settings').toggle(val === 'independent');
+        $('#pw-st-profile-settings').toggle(val === 'st_profile');
+        if (val === 'st_profile') {
+            renderStConnectionProfiles($('#pw-st-profile-select').val() || loadState()?.localConfig?.stProfileId || '');
+        }
+    });
+
+    $(document).on('click.pw', '#pw-st-profile-refresh', function (e) {
+        e.preventDefault();
+        const cur = $('#pw-st-profile-select').val() || '';
+        const count = renderStConnectionProfiles(cur);
+        if (count > 0) toastr.success(`已刷新 ${count} 个酒馆连接配置`);
+        else toastr.warning('未检测到酒馆连接配置，请先在 SillyTavern「API 连接」中创建连接配置');
+    });
+
+    // Keep manual model text input and select dropdown in sync
+    $(document).on('change.pw', '#pw-api-model-select', function () {
+        const val = String($(this).val() || '').trim();
+        if (val) $('#pw-api-model-manual').val(val);
+    });
+    $(document).on('input.pw change.pw', '#pw-api-model-manual', function () {
+        const val = String($(this).val() || '').trim();
+        if (!val) return;
+        const $sel = $('#pw-api-model-select');
+        if ($sel.find(`option[value="${val.replace(/"/g, '\\"')}"]`).length === 0) {
+            $sel.append(`<option value="${_esc(val)}">${_esc(val)}</option>`);
+        }
+        $sel.val(val);
+    });
+
+    // === LoreCodex 同人框架与书库联动事件 ===
+    const syncLoreCodexUi = () => {
+        const conf = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+        uiStateCache.loreCodex = conf;
+        const anyOn = conf.enabled || conf.useFramework;
+        $('#pw-lorecodex-section').toggleClass('active', anyOn);
+        $('#pw-lorecodex-panel').css('display', anyOn ? 'flex' : 'none');
+        $('#pw-lorecodex-book-opts').css('display', conf.enabled ? 'flex' : 'none');
+        $('#pw-lorecodex-order-row').css('display', conf.mode === 'inspiration_oc' ? 'none' : 'flex');
+        const modeInfo = LORE_MODES[conf.mode] || LORE_MODES.fanfic_user_oc;
+        $('#pw-lorecodex-mode-hint').text(modeInfo.hint);
+    };
+
+    $(document).on('change.pw', '#pw-lorecodex-framework-toggle', function () {
+        uiStateCache.loreCodex = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+        uiStateCache.loreCodex.useFramework = $(this).prop('checked');
+        syncLoreCodexUi();
+        saveData();
+    });
+
+    $(document).on('change.pw', '#pw-lorecodex-toggle', function () {
+        uiStateCache.loreCodex = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+        uiStateCache.loreCodex.enabled = $(this).prop('checked');
+        syncLoreCodexUi();
+        saveData();
+        if (uiStateCache.loreCodex.enabled) {
+            refreshLoreCodexCorporaUi(false);
+        }
+    });
+
+    $(document).on('change.pw', '#pw-lorecodex-mode', function () {
+        uiStateCache.loreCodex = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+        uiStateCache.loreCodex.mode = $(this).val();
+        syncLoreCodexUi();
+        saveData();
+    });
+
+    $(document).on('change.pw', '#pw-lorecodex-corpus', function () {
+        uiStateCache.loreCodex = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+        uiStateCache.loreCodex.corpusId = String($(this).val() || '').trim();
+        saveData();
+    });
+
+    $(document).on('input.pw change.pw', '#pw-lorecodex-keywords', function () {
+        uiStateCache.loreCodex = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+        uiStateCache.loreCodex.focusKeywords = String($(this).val() || '').trim();
+        saveData();
+    });
+
+    $(document).on('input.pw change.pw', '#pw-lorecodex-order', function () {
+        uiStateCache.loreCodex = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+        uiStateCache.loreCodex.currentOrder = String($(this).val() || '').trim();
+        saveData();
+    });
+
+    $(document).on('click.pw', '#pw-lorecodex-refresh', async function (e) {
+        e.preventDefault();
+        const $icon = $(this).find('i').addClass('fa-spin');
+        try {
+            const res = await refreshLoreCodexCorporaUi(true);
+            if (!res.available) {
+                toastr.warning('未检测到 LoreCodex 书库插件，请先安装并启用 LoreCodex');
+            } else if (res.corpora.length > 0) {
+                toastr.success(`已刷新 ${res.corpora.length} 本原著书库`);
+            } else {
+                toastr.info('LoreCodex 当前尚未导入任何书库');
+            }
+        } finally {
+            $icon.removeClass('fa-spin');
+        }
+    });
 
     $(document).on('click.pw', '#pw-api-fetch', async function (e) {
         e.preventDefault();
-        const url = $('#pw-api-url').val().replace(/\/$/, '');
-        const key = $('#pw-api-key').val();
+        const url = String($('#pw-api-url').val() || '').trim();
+        const key = String($('#pw-api-key').val() || '').trim();
+        const prevModel = getResolvedIndepModel();
         const $btn = $(this).find('i').addClass('fa-spin');
-        const isAnthropicStyle = url.toLowerCase().includes('anthropic.com') || url.includes('/v1/messages');
         try {
-            let data = null;
-            if (isAnthropicStyle) {
-                let base = url.replace(/\/v1\/messages$/, '').replace(/\/v1$/, '').replace(/\/$/, '');
-                const anthEp = `${base}/v1/models`;
-                try {
-                    const res = await fetch(anthEp, {
-                        method: 'GET',
-                        headers: {
-                            'x-api-key': key,
-                            'anthropic-version': '2023-06-01'
-                        }
-                    });
-                    if (res.ok) data = await res.json();
-                } catch { }
-            }
-            if (!data) {
-                // 规范化：支持 https://x/ , https://x/v1 , https://x/v1/chat/completions 等写法
-                const cleanBase = url.replace(/\/chat\/completions$/, '');
-                const endpoints = [
-                    /\/v\d+$/.test(cleanBase) ? `${cleanBase}/models` : `${cleanBase}/v1/models`,
-                    `${cleanBase}/models`
-                ];
-                for (const ep of endpoints) {
-                    try {
-                        const res = await fetch(ep, { method: 'GET', headers: { 'Authorization': `Bearer ${key}` } });
-                        if (res.ok) { data = await res.json(); break; }
-                    } catch { }
-                }
-            }
-            if (!data) throw new Error("连接失败或无法获取模型列表");
-            const rawList = data.data || data;
-            const models = (Array.isArray(rawList) ? rawList : []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean).sort();
+            const { models } = await fetchModelList({ url, apiKey: key, timeoutMs: 15000 });
             const $select = $('#pw-api-model-select').empty();
-            models.forEach(m => $select.append(`<option value="${m}">${m}</option>`));
-            if (models.length > 0) $select.val(models[0]);
+            models.forEach(m => $select.append(`<option value="${_esc(m)}">${_esc(m)}</option>`));
+            if (prevModel && models.includes(prevModel)) {
+                $select.val(prevModel);
+            } else if (models.length > 0) {
+                $select.val(models[0]);
+                $('#pw-api-model-manual').val(models[0]);
+            }
+            saveCurrentState();
             toastr.success(`获取到 ${models.length} 个模型`);
-        } catch (e) { toastr.error(e.message); }
-        finally { $btn.removeClass('fa-spin'); }
+        } catch (err) {
+            toastr.error(formatApiError(err, { timeoutSec: 15 }));
+        } finally {
+            $btn.removeClass('fa-spin');
+        }
     });
 
     $(document).on('click.pw', '#pw-api-test', async function (e) {
         e.preventDefault();
-        const url = $('#pw-api-url').val().replace(/\/$/, '');
-        const key = $('#pw-api-key').val();
-        const model = $('#pw-api-model-select').val();
+        const url = String($('#pw-api-url').val() || '').trim();
+        const key = String($('#pw-api-key').val() || '').trim();
+        const model = getResolvedIndepModel();
         const $btn = $(this).html('<i class="fas fa-spinner fa-spin"></i>');
-        const isAnthropicStyle = url.toLowerCase().includes('anthropic.com') || url.includes('/v1/messages');
+        const controller = new AbortController();
+        const timer = setTimeout(() => { try { controller.abort(); } catch {} }, 20000);
         try {
-            if (isAnthropicStyle) {
-                let base = url.replace(/\/v1\/messages$/, '').replace(/\/v1$/, '').replace(/\/$/, '');
-                const ep = `${base}/v1/messages`;
-                const res = await fetch(ep, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-api-key': key,
-                        'anthropic-version': '2023-06-01'
-                    },
-                    body: JSON.stringify({
-                        model: model || 'claude-3-5-haiku-20241022',
-                        max_tokens: 16,
-                        messages: [{ role: 'user', content: 'Hi' }]
-                    })
-                });
-                if (res.ok) toastr.success("连接成功！");
-                else toastr.error(`失败: ${res.status}`);
-            } else {
-                const cleanBase = url.replace(/\/chat\/completions$/, '');
-                const ep = /\/v\d+$/.test(cleanBase) ? `${cleanBase}/chat/completions` : `${cleanBase}/v1/chat/completions`;
-                const res = await fetch(ep, {
-                    method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
-                    body: JSON.stringify({ model: model, messages: [{ role: 'user', content: 'Hi' }], max_tokens: 5 })
-                });
-                if (res.ok) toastr.success("连接成功！");
-                else toastr.error(`失败: ${res.status}`);
-            }
-        } catch (e) { toastr.error("请求发送失败"); }
-        finally { $btn.html('<i class="fa-solid fa-plug"></i>'); }
+            const testModel = model || (isAnthropicEndpoint(url) ? 'claude-3-5-haiku-20241022' : '');
+            await sendIndependentRequest({
+                url,
+                apiKey: key,
+                model: testModel,
+                messages: [{ role: 'user', content: 'Hi' }],
+                useStream: false,
+                maxTokens: 16,
+                signal: controller.signal,
+            });
+            toastr.success("连接成功！");
+        } catch (err) {
+            toastr.error("连接测试失败：" + formatApiError(err, { timeoutSec: 20, timedOutBySelf: controller.signal.aborted }));
+        } finally {
+            clearTimeout(timer);
+            $btn.html('<i class="fa-solid fa-plug"></i>');
+        }
     });
 
     $(document).on('click.pw', '#pw-api-save', () => {
@@ -3921,7 +4070,9 @@ function bindEvents() {
             templateRefine: defaultTemplateRefinePrompt,
             npcTemplateRefine: defaultNpcTemplateRefinePrompt,
             personaGen: defaultPersonaGenPrompt,
-            npcGen: defaultNpcGenPrompt
+            npcGen: defaultNpcGenPrompt,
+            chatInfer: defaultChatInferPrompt,
+            npcChatInfer: defaultNpcChatInferPrompt,
         };
         if (defaults[type]) {
             $('#pw-prompt-editor').val(defaults[type]);
@@ -4456,6 +4607,66 @@ const renderHistoryList = () => {
 };
 
 
+function getResolvedIndepModel() {
+    const manual = String($('#pw-api-model-manual').val() || '').trim();
+    if (manual) return manual;
+    return String($('#pw-api-model-select').val() || '').trim();
+}
+
+function renderStConnectionProfiles(selectedId = '') {
+    const $select = $('#pw-st-profile-select');
+    if (!$select.length) return 0;
+    const profiles = getStConnectionProfiles();
+    $select.empty();
+    if (profiles.length === 0) {
+        $select.append('<option value="">-- 未检测到酒馆连接配置 --</option>');
+        return 0;
+    }
+    profiles.forEach(p => {
+        const id = String(p.id || p.name || '');
+        const label = p.name || id;
+        $select.append(`<option value="${_esc(id)}">${_esc(label)}</option>`);
+    });
+    if (selectedId && $select.find(`option[value="${selectedId.replace(/"/g, '\\"')}"]`).length > 0) {
+        $select.val(selectedId);
+    } else if (profiles[0]?.id) {
+        $select.val(String(profiles[0].id));
+    }
+    return profiles.length;
+}
+
+async function refreshLoreCodexCorporaUi(force = false) {
+    const $select = $('#pw-lorecodex-corpus');
+    const res = await loadLoreCodexCorpora(window, { force });
+    loreCodexCorporaCache = res.corpora || [];
+    if (!$select.length) return res;
+
+    const conf = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+    $select.empty();
+    if (!res.available) {
+        $select.append('<option value="">未检测到 LoreCodex 插件</option>');
+        return res;
+    }
+    $select.append('<option value="">-- 跟随 LoreCodex 当前书库 --</option>');
+    res.corpora.forEach(c => {
+        const id = String(c.id || '');
+        const name = String(c.name || id);
+        $select.append(`<option value="${_esc(id)}">${_esc(name)}</option>`);
+    });
+
+    const preferredId = conf.corpusId || res.activeCorpusId || '';
+    if (preferredId && $select.find(`option[value="${preferredId.replace(/"/g, '\\"')}"]`).length > 0) {
+        $select.val(preferredId);
+        if (!conf.corpusId && res.activeCorpusId) {
+            uiStateCache.loreCodex.corpusId = res.activeCorpusId;
+            saveData();
+        }
+    } else {
+        $select.val('');
+    }
+    return res;
+}
+
 // ---[新增] 渲染 API 配置预设下拉框 ---
 function renderApiProfiles() {
     const savedState = loadState();
@@ -4813,5 +5024,5 @@ jQuery(async () => {
     addPersonaButton(); 
     bindEvents(); 
     loadThemeCSS('style.css'); // Default theme
-    console.log("[PW] Persona Weaver Loaded (v2.7.2 - Hotfix)");
+    console.log(`[PW] Persona Weaver Loaded (v${CURRENT_VERSION})`);
 });

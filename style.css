@@ -1059,6 +1059,86 @@
     overflow-y: auto;
 }
 
+/* LoreCodex Fanfic Framework & Book Retrieval Panel */
+.pw-lorecodex-section {
+    border: 1px solid var(--pw-border);
+    border-radius: 6px;
+    background: rgba(128, 128, 128, 0.06);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.2s ease, background 0.2s ease;
+}
+.pw-lorecodex-section.active {
+    border-color: var(--SmartThemeQuoteColor, #83c168);
+    background: rgba(128, 128, 128, 0.1);
+}
+.pw-lorecodex-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.pw-lorecodex-toggles {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+.pw-lorecodex-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    font-size: 0.85em;
+    color: var(--pw-text-main);
+    user-select: none;
+    white-space: nowrap;
+}
+.pw-lorecodex-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--pw-border);
+}
+.pw-lorecodex-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.pw-lorecodex-field > label {
+    font-size: 0.85em;
+    opacity: 0.85;
+    min-width: 118px;
+    white-space: nowrap;
+    color: var(--pw-text-main);
+}
+.pw-lorecodex-input {
+    flex: 1;
+    min-width: 150px;
+    padding: 5px 8px;
+    font-size: 0.88em;
+}
+.pw-lorecodex-hint {
+    font-size: 0.78em;
+    opacity: 0.72;
+    line-height: 1.45;
+    padding: 2px 4px;
+    color: var(--pw-text-main);
+}
+.pw-lorecodex-status {
+    font-size: 0.8em;
+    padding: 5px 8px;
+    border-radius: 4px;
+    background: rgba(128, 128, 128, 0.14);
+    color: var(--SmartThemeQuoteColor, #83c168);
+    line-height: 1.4;
+}
+
 /* Responsive adjustments */
 @media (max-width: 600px) {
     #pw-chat-history-section { padding: 8px; }
@@ -1067,4 +1147,5 @@
     .pw-avatar-strip-img { width: 32px; height: 32px; }
     .pw-avatar-add-btn { width: 28px; height: 28px; }
     .pw-context-row { padding: 6px 8px; font-size: 0.9em; }
+    .pw-lorecodex-field > label { min-width: auto; width: 100%; }
 }

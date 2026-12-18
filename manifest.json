@@ -2,11 +2,11 @@
 {
     "display_name": "Persona Weaver (User人设生成器)",
     "name": "st-persona-weaver",
-    "version": "3.4.6",
+    "version": "3.5.0",
     "author": "Yellows & AI",
-    "description": "AI辅助生成与润色User/NPC设定",
+    "description": "AI辅助生成与润色User/NPC设定，支持酒馆连接配置与LoreCodex同人框架联动",
     "js": "index.js",
     "css": "style.css",
     "type": "extension",
-    "notes": "v3.4.6 更新：\n1.独立 API 与主 API 支持流式输出\n2.修复使用剧情推断时部分条目为空的情况\n3.修复纯润色时未涉及字段被清空或被替换为占位符的问题"
+    "notes": "v3.5.0 更新：\n1.全面修复独立 API 地址规范化、空 Key 请求头、流式回退 JSON、思考标签清理与错误提示\n2.主 API 支持无 TavernHelper 原生回退，新增「酒馆连接配置（免跨域）」来源与手动模型名输入\n3.新增「套用 LoreCodex 同人框架」与「联动 LoreCodex 原著书库」独立开关（支持同人主角原创、同人设定创作、借名作灵感做原创，始终由本插件所选模型撰写）"
 }
