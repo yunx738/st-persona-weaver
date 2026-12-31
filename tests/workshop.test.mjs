@@ -6,7 +6,7 @@ import {
     applyEdits, readPassages, runWorkshop, selectionResult, translateDraft, translationContext,
     validateDraft, interruptible,
 } from '../persona-agent.js';
-import { journal, newProgress, progressStore, skipStage } from '../workshop-progress.js';
+import { journal, newProgress, progressStore, skipStage, localReplyStage } from '../workshop-progress.js';
 
 // JSON is a subset of YAML. Exercise the same document boundary without installing
 // a second copy of the host's parser in the extension.
@@ -142,7 +142,7 @@ test('template, multicharacter, empty schema and four-layer validation', () => {
     const job = makeJob({ template: '{"姓名":null,"经历":{"学校":null}}', settings: normalizeWorkshop({ format: 'template' }) });
     const text = '{"姓名":"あき","经历":{"学校":"高校"}}';
     validateDraft(text, job, yaml);
-    assert.throws(() => validateDraft(jp, job, yaml), /模板/);
+    assert.doesNotThrow(() => validateDraft(jp, job, yaml));
     assert.throws(() => validateDraft(text + '\n---\n' + text, job, yaml), /一份/);
     validateDraft(text + '\n---\n' + text, { ...job, npc: true }, yaml);
     assert.throws(() => validateDraft(text, { ...job, schema: true }, yaml), /空模板/);
@@ -151,6 +151,91 @@ test('template, multicharacter, empty schema and four-layer validation', () => {
     validateDraft(JP_LAYERS.join('\n'), job);
     validateDraft(ZH_LAYERS.join('\n'), job, null, true);
     assert.throws(() => validateDraft(JP_LAYERS.slice(1).join('\n'), job), /缺少/);
+});
+
+test('template differences are advisory while the actual manuscript anchors review and translation', async () => {
+    const template = '{"基本资料":{"姓名":null,"性别":null},"经历":null}';
+    const job = makeJob({ settings: normalizeWorkshop({ format: 'template' }), template });
+    const cases = [
+        '{"姓名":"あき","性别":"女","经历":"学生"}',
+        '{"经历":"学生","基本资料":{"姓名":"あき","性别":"女"}}',
+        '{"基本资料":{"姓名":"あき","性别":"女"},"前世性别":"男","经历":"学生"}',
+        '{"基本资料":{"姓名":"あき","性别":"女"}}',
+    ];
+    for (const draft of cases) {
+        const calls = [];
+        const translated = draft.replace('あき', '秋');
+        const ask = async (role, messages) => {
+            calls.push(role);
+            if (role === 'translator') assert.equal(messages[1].content, draft);
+            return { reader: plan, writer: draft, editor: '{"edits":[]}', translator: translated }[role];
+        };
+        const result = await runWorkshop(job, { yaml, ask });
+        assert.equal(result.draft, draft);
+        assert.equal(result.events.filter(e => e.stage === 'warning').length, 1);
+        const context = translationContext(job);
+        const output = await translateDraft(draft, context, job.settings, { yaml, ask });
+        assert.equal(output.text, translated);
+        assert.deepEqual(calls, ['reader', 'writer', 'editor', 'translator']);
+        assert.throws(() => output.check('{"姓名":"秋"}'), /结构/);
+        assert.throws(() => output.check(translated.replace('姓名', '名字')), /结构/);
+    }
+});
+
+test('an unreadable source template cannot block a valid direct draft but invalid output still needs repair', async () => {
+    const job = makeJob({ settings: normalizeWorkshop({ mode: 'direct', format: 'template' }), template: '{' });
+    const result = await runWorkshop(job, { yaml, ask: async () => jp });
+    assert.equal(result.draft, jp);
+    assert.match(result.events.find(e => e.stage === 'warning').detail, /模板无法解析/);
+    await assert.rejects(runWorkshop(job, { yaml, ask: async () => '{' }));
+});
+
+test('a v4.0.0 checkpoint uses the existing writer reply and book evidence without retrying the paid stages', async () => {
+    const job = makeJob({ settings: normalizeWorkshop({ format: 'template' }), lookup: true,
+        template: '{"基本资料":{"姓名":null},"经历":null}' });
+    const draft = '{"姓名":"あき","前世性别":"男"}';
+    const old = {
+        version: 1, stage: 'writer', kind: 'generate', cmd: { request: job.request },
+        options: { mode: 'agent', format: 'template', autoTranslate: true, adoptEdits: false },
+        partial: '```yaml\n' + draft + '\n```',
+        done: { reader: JSON.parse(plan), search: { corpusName: '本', evidence: '既存の資料' } },
+    };
+    const state = progressStore('old', assert.fail, () => ({ getItem: () => JSON.stringify(old) })).read();
+    const local = localReplyStage(state, 'resume');
+    assert.equal(local, 'writer');
+    assert.equal(localReplyStage(state, 'retry'), null);
+    assert.equal(localReplyStage({ ...state, partial: '' }, 'resume'), null);
+    const calls = [];
+    const deps = {
+        yaml, ...journal(state, () => {}), search: () => assert.fail('already retrieved'),
+        ask(role, messages) {
+            if (role === local) return state.partial;
+            calls.push(role);
+            if (role === 'editor') {
+                assert.match(messages[1].content, /既存の資料/);
+                return '{"edits":[]}';
+            }
+            return draft.replace('あき', '秋');
+        },
+    };
+    const result = await runWorkshop(job, deps);
+    assert.equal(state.done.writer, draft);
+    assert.equal(state.partial, '');
+    await translateDraft(result.text, translationContext(job), job.settings, deps);
+    assert.deepEqual(calls, ['editor', 'translator']);
+});
+
+test('pasted Japanese drafts can be translated without a model or template for writing', async () => {
+    const calls = [];
+    const output = await translateDraft('今朝は雨。', { format: 'prose', pasted: true }, normalizeWorkshop(), {
+        ask: async (role, messages) => {
+            calls.push(role);
+            assert.equal(messages[1].content, '今朝は雨。');
+            return '今天早上有雨。';
+        },
+    });
+    assert.deepEqual(calls, ['translator']);
+    assert.equal(output.text, '今天早上有雨。');
 });
 
 test('translator cannot lose macros, fields or array elements', async () => {

@@ -1,4 +1,4 @@
-import { SKIPS } from './workshop-progress.js';
+import { SKIPS, hasWriterReply } from './workshop-progress.js';
 import { FORMATS, LESSONS, ROLES, normalizeWorkshop, resolveRoute, TRANSLATION_STYLE } from './workshop.js';
 
 const STORE = 'pw_workshop_v1';
@@ -35,8 +35,8 @@ export function mountWorkshop(root, { catalog, info, save, run, cancel }) {
             <textarea id="pw-ws-agreement" rows="3" placeholder="例如：写到初中毕业前。保留我写的家世。其余等故事发生时再说。"></textarea>
         </details>
         <div class="pw-ws-row" id="pw-ws-selection" hidden><span></span><button type="button">取消选区</button></div>
-        <details id="pw-ws-original" hidden><summary>日文原稿</summary>
-            <textarea id="pw-ws-japanese" rows="9" lang="ja" spellcheck="false" aria-label="编辑日文原稿"></textarea>
+        <details id="pw-ws-original"><summary>日文原稿</summary>
+            <textarea id="pw-ws-japanese" rows="9" lang="ja" spellcheck="false" aria-label="编辑日文原稿" placeholder="可直接粘贴写好的日文稿，单独审稿或翻译。"></textarea>
             <div class="pw-ws-row">
                 <button type="button" id="pw-ws-translate">只译这份日文稿</button>
                 <button type="button" id="pw-ws-review-jp">只审这份日文稿</button>
@@ -53,6 +53,7 @@ export function mountWorkshop(root, { catalog, info, save, run, cancel }) {
             </details>
             <div class="pw-ws-row">
                 <button type="button" id="pw-ws-resume">继续</button>
+                <button type="button" id="pw-ws-retry" hidden>重新请求主笔</button>
                 <button type="button" id="pw-ws-skip">跳过</button>
                 <button type="button" id="pw-ws-discard">放弃进度</button>
             </div>
@@ -205,18 +206,23 @@ export function mountWorkshop(root, { catalog, info, save, run, cancel }) {
         save(info().key, JSON.stringify(info().data));
     };
     const originalBox = $('#pw-ws-original'), manuscript = $('#pw-ws-japanese');
+    function updateOriginalLabel() {
+        originalBox.querySelector('summary').textContent = manuscript.value.trim() ? '日文原稿' : '粘贴已有日文稿';
+    }
     $('#pw-ws-translate').onclick = () => run('translate');
     $('#pw-ws-review-jp').onclick = () => run('auditJP');
     function storeJapanese(text, context) {
         const { data, key } = info();
         data.manuscript = { text, context };
         manuscript.value = text;
-        originalBox.hidden = !text;
+        updateOriginalLabel();
         save(key, JSON.stringify(data));
     }
     manuscript.oninput = () => {
-        const { data, key } = info();
-        if (data.manuscript) data.manuscript.text = manuscript.value;
+        const { data, key, npc } = info();
+        if (!data.manuscript) data.manuscript = { context: { format: 'prose', pasted: true, npc } };
+        data.manuscript.text = manuscript.value;
+        updateOriginalLabel();
         save(key, JSON.stringify(data));
     };
     mode.onchange = format.onchange = () => {
@@ -230,7 +236,7 @@ export function mountWorkshop(root, { catalog, info, save, run, cancel }) {
         clearJob();
         $('#pw-ws-agreement').value = info().data.agreements || '';
         manuscript.value = info().data.manuscript?.text || '';
-        originalBox.hidden = !manuscript.value;
+        updateOriginalLabel();
         refresh();
     }
     function current() {
@@ -262,15 +268,25 @@ export function mountWorkshop(root, { catalog, info, save, run, cancel }) {
         box.querySelector('strong').textContent = '待继续 · ' + name;
         box.querySelector('p').textContent = (job.cmd.request || '上次的委托').slice(0, 60) +
             (stages.length ? '　已处理 ' + stages.join('、') : '') + '。可先到工坊换模型。';
-        $('#pw-ws-resume').textContent = job.stage === 'apply' ? '重新打开对比' : '从这里继续';
+        const reusable = hasWriterReply(job);
+        if (reusable) box.querySelector('p').textContent = '主笔已返回文字，请先看稿件是否完整。用现稿继续不会再次调用主笔。';
+        $('#pw-ws-resume').textContent = reusable ? '用现稿继续' : job.stage === 'apply' ? '重新打开对比' : '从这里继续';
+        $('#pw-ws-resume').disabled = false;
+        $('#pw-ws-retry').hidden = !reusable;
+        $('#pw-ws-repair').hidden = reusable;
         const skip = SKIPS[job.stage];
         $('#pw-ws-skip').hidden = !skip || (!!job.cmd.audit || job.kind === 'translate');
         $('#pw-ws-skip').textContent = skip || '';
         box.querySelector('details').hidden = !job.partial;
+        box.querySelector('details').open = reusable;
         $('#pw-ws-partial').value = job.partial || '';
-        $('#pw-ws-partial').oninput = e => { job.partial = e.target.value; run('savePartial', job); };
+        $('#pw-ws-partial').oninput = e => {
+            job.partial = e.target.value;
+            $('#pw-ws-resume').disabled = reusable && !job.partial.trim();
+            run('savePartial', job);
+        };
     }
-    for (const name of ['resume', 'skip', 'repair', 'discard']) {
+    for (const name of ['resume', 'retry', 'skip', 'repair', 'discard']) {
         $('#pw-ws-' + name).onclick = () => run(name);
     }
     function setBusy(value) {

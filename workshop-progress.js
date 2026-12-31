@@ -42,6 +42,18 @@ export function newProgress(kind, cmd, settings, info) {
 
 export const SKIPS = { reader: '跳过读稿', search: '跳过查书', editor: '跳过审稿', translator: '仅保留日文' };
 
+// v4.0.0 saved the raw writer reply in partial before enforcing the template.
+// Reuse it on a normal resume. Only an explicit retry should pay for a rewrite.
+export function hasWriterReply(progress) {
+    return progress?.stage === 'writer' && !Object.hasOwn(progress.done, 'writer')
+        && typeof progress.partial === 'string' && !!progress.partial.trim();
+}
+
+export function localReplyStage(progress, action) {
+    if (action === 'repair' || (action === 'resume' && hasWriterReply(progress))) return progress.stage;
+    return null;
+}
+
 export function skipStage(progress) {
     const { stage, done } = progress;
     if (stage === 'reader') done.reader = { notes: [], queries: [] };

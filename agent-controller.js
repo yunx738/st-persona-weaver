@@ -4,7 +4,7 @@ import {
     runWorkshop, translateDraft, translationContext, interruptible, selectionResult, validateDraft,
 } from './persona-agent.js';
 import { formatApiError } from './api-client.js';
-import { progressStore, newProgress, skipStage, journal } from './workshop-progress.js';
+import { progressStore, newProgress, skipStage, journal, localReplyStage } from './workshop-progress.js';
 
 export function attachWorkshop(root, host) {
     const el = id => root.querySelector('#pw-' + id);
@@ -92,7 +92,7 @@ export function attachWorkshop(root, host) {
             }
             return;
         }
-        const resume = ['resume', 'skip', 'repair'].includes(action);
+        const resume = ['resume', 'skip', 'repair', 'retry'].includes(action);
         if (resume && !saved) { restore(); return host.warn('当前对话没有未完成的任务。'); }
         const reroll = action === 'reroll';
         if (reroll && !previous) return;
@@ -127,7 +127,8 @@ export function attachWorkshop(root, host) {
             Object.assign(settings, progress.options);
         }
         if (translating && !resume) progress.manuscript = { ...data.manuscript };
-        const repair = action === 'repair' ? progress.stage : null;
+        const repair = localReplyStage(progress, action);
+        if (repair && !progress.partial?.trim()) return host.warn('请先填入要继续使用的内容。');
         const session = host.identity();
         const controller = new AbortController();
         const { signal } = controller;
@@ -216,7 +217,7 @@ export function attachWorkshop(root, host) {
             }
             // Once the Japanese text has been reviewed, translation and reopening a
             // comparison require no access to world books, avatars, chat or old APIs.
-            const hasDraft = progress.done.writer && (progress.done.editor || settings.mode === 'direct');
+            const hasDraft = (progress.done.writer || repair === 'writer') && (progress.done.editor || settings.mode === 'direct');
             let material = {};
             if (!hasDraft) {
                 material = await interruptible(() => host.prepare({ ...progress.info, ...cmd, kind }, signal), signal);
@@ -225,6 +226,11 @@ export function attachWorkshop(root, host) {
             }
             valid();
             const job = { ...material, ...progress.material, ...cmd, schema, npc, chat, framework, settings };
+            if (repair === 'writer') {
+                // The writer already received the original lookup. Reuse it for
+                // review even if the current LoreCodex switch has changed.
+                job.lookup = !!progress.done.search;
+            }
             const context = { ...translationContext(job), runId: progress.id };
             let source = '';
             const keep = value => {
@@ -286,6 +292,7 @@ export function attachWorkshop(root, host) {
             if (root.isConnected) {
                 panel.setBusy(false);
                 restore();
+                if (!el('ws-paused').hidden && !pending) el('ws-paused').scrollIntoView({ block: 'nearest' });
             }
         }
     }

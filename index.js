@@ -26,7 +26,7 @@ import {
 import { attachWorkshop } from "./agent-controller.js";
 
 const extensionName = "st-persona-weaver";
-const CURRENT_VERSION = "4.0.0";
+const CURRENT_VERSION = "4.0.1";
 
 const UPDATE_CHECK_URL = "https://raw.githubusercontent.com/yunx738/st-persona-weaver/main/manifest.json";
 
