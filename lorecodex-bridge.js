@@ -314,6 +314,7 @@ export function cleanFrameworkOutput(rawText) {
  */
 export async function retrieveLoreCodexContext({
     config,
+    agentQueries = [],
     userRequest = '',
     charName = '',
     userName = '{{user}}',
@@ -395,13 +396,20 @@ export async function retrieveLoreCodexContext({
     }
 
     // Step 2: 1 single batched call to LoreCodex's own configured Librarian retrieval pipeline
-    const queries = buildLoreCodexQueries({
+    const defaults = buildLoreCodexQueries({
         mode: cfg.mode,
         userRequest,
         focusKeywords: cfg.focusKeywords,
         charName,
         isNpcMode,
     });
+
+    const targeted = agentQueries.filter(q => typeof q === 'string' && q.trim()).slice(0, 2)
+        .map(q => q.trim().slice(0, 130));
+    const queries = targeted.length && !isInspiration
+        ? [...new Set([defaults[0], ...targeted, ...defaults].filter(Boolean))].slice(0, 3)
+        : defaults;
+    if (signal?.aborted) throw new DOMException('已停止', 'AbortError');
 
     emit(isInspiration ? '正在从参考书目提取人物塑造与风格灵感...' : '正在检索原著世界观与人物资料...');
     let librarian = null;
@@ -469,6 +477,8 @@ export async function retrieveLoreCodexContext({
 
     return {
         used: Boolean(promptBlock),
+        // The workshop takes only the evidence, without the legacy writing formula.
+        evidence: sections.slice(1).filter(part => !part.startsWith('（提示：')).join('\n\n'),
         corpusId: resolvedCorpusId,
         corpusName,
         mode: cfg.mode,

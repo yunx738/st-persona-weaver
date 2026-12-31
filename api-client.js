@@ -141,6 +141,12 @@ export function extractContentBlocksText(content) {
  * legacy completions, OpenAI Responses API, and detects HTTP-200 embedded error payloads.
  */
 export function extractTextFromJsonResponse(json, isAnthropic = false) {
+    const text = readCompletionText(json, isAnthropic);
+    checkOutputLimit(json, text);
+    return text;
+}
+
+function readCompletionText(json, isAnthropic) {
     if (!json || typeof json !== 'object') {
         throw new Error('接口返回的 JSON 数据为空或格式异常');
     }
@@ -200,6 +206,14 @@ export function extractTextFromJsonResponse(json, isAnthropic = false) {
     throw new Error('无法解析接口返回格式（未找到有效的文本内容）');
 }
 
+function checkOutputLimit(frame, partialText) {
+    const reason = frame?.choices?.[0]?.finish_reason || frame?.stop_reason || frame?.delta?.stop_reason || frame?.incomplete_details?.reason;
+    if (!['length', 'max_tokens', 'max_output_tokens'].includes(reason)) return;
+    const error = new Error('输出达到模型长度上限，请缩短要求或更换模型。');
+    error.partialText = partialText;
+    throw error;
+}
+
 /**
  * Parse an SSE stream response. Automatically falls back to JSON parsing if the
  * server ignored `stream: true` and returned `application/json`.
@@ -223,7 +237,8 @@ export async function readSSEResponse(res, isAnthropic = false, onDelta = null) 
         try {
             const json = JSON.parse(text);
             return extractTextFromJsonResponse(json, isAnthropic);
-        } catch {
+        } catch (err) {
+            if (err.partialText) throw err;
             throw new Error('当前环境不支持流式读取，请关闭「流式输出」后再试。原始返回前 200 字：' + text.slice(0, 200));
         }
     }
@@ -293,6 +308,7 @@ export async function readSSEResponse(res, isAnthropic = false, onDelta = null) 
                     try { onDelta(piece); } catch { /* ignore callback error */ }
                 }
             }
+            checkOutputLimit(json, fullText);
         }
     };
 
@@ -326,7 +342,7 @@ export async function readSSEResponse(res, isAnthropic = false, onDelta = null) 
             const json = JSON.parse(rawFallback.trim());
             return extractTextFromJsonResponse(json, isAnthropic);
         } catch (e) {
-            if (e && String(e.message || '').startsWith('接口返回错误')) throw e;
+            if (e?.partialText || String(e?.message || '').startsWith('接口返回错误')) throw e;
         }
     }
 
@@ -596,6 +612,7 @@ export async function sendStProfileRequest({
     useStream = true,
     signal = undefined,
     context = null,
+    onText = null,
 } = {}) {
     const pid = String(profileId || '').trim();
     if (!pid) {
@@ -612,6 +629,20 @@ export async function sendStProfileRequest({
         extractData: true,
     });
 
+    // ST / Luker return a stream factory when streaming is enabled. Each
+    // frame contains the entire visible text to date, not a delta.
+    const stream = typeof result === 'function' ? await result() : result;
+    if (stream?.[Symbol.asyncIterator]) {
+        let text = '';
+        for await (const frame of stream) {
+            signal?.throwIfAborted();
+            if (typeof frame?.text !== 'string') continue;
+            text = frame.text;
+            onText?.(text);
+        }
+        if (!text.trim()) throw new Error('酒馆连接配置没有返回流式正文。');
+        return text;
+    }
     if (typeof result === 'string') return result;
     if (result && typeof result.content === 'string') return result.content;
     if (result && typeof result === 'object') {

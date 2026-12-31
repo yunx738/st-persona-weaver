@@ -1,0 +1,261 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { sendStProfileRequest } from '../api-client.js';
+import { getLessons, normalizeWorkshop, resolveRoute, JP_LAYERS, ZH_LAYERS } from '../workshop.js';
+import {
+    applyEdits, readPassages, runWorkshop, selectionResult, translateDraft, translationContext,
+    validateDraft, interruptible,
+} from '../persona-agent.js';
+import { journal, newProgress, progressStore, skipStage } from '../workshop-progress.js';
+
+// JSON is a subset of YAML. Exercise the same document boundary without installing
+// a second copy of the host's parser in the extension.
+const yaml = {
+    parseAllDocuments(input) {
+        return input.split('\n---\n').map(s => ({ errors: [], toJS: () => JSON.parse(s) }));
+    },
+};
+const plan = JSON.stringify({ notes: ['入学前。'], queries: ['学校'] });
+const jp = JSON.stringify({ 名前: 'あき', 性格: '物静か。' });
+const review = JSON.stringify({ edits: [{ before: '物静か。', after: '口数が少ない。', note: '語調' }] });
+const zh = JSON.stringify({ 姓名: '秋', 性格: '安静。' });
+const makeJob = overrides => ({
+    userName: '玩家', request: '原作开局，写一份简单人设', current: '', settings: normalizeWorkshop(),
+    sources: { 卡片: 'PRIVATE_CARD', 会话: 'PRIVATE_CHAT' },
+    ...overrides,
+});
+
+test('agent defaults, optional lessons and model routing do not store secrets', () => {
+    const settings = normalizeWorkshop({ routes: {
+        writer: { source: 'independent:1', key: 'secret' },
+        reader: { source: 'writer', model: 'mini' },
+        translator: { source: 'st:t' },
+    } });
+    const cfg = { st: [{ id: 't', name: '译笔' }], independent: [{ id: '1', model: 'writer', key: 'secret', url: 'https://example.test/v1' }] };
+    assert.equal(settings.mode, 'agent');
+    assert.equal(settings.format, 'brief');
+    assert.equal(settings.autoTranslate, true);
+    assert.equal(settings.adoptEdits, false);
+    assert.doesNotMatch(JSON.stringify(settings), /secret/);
+    assert.equal(resolveRoute('writer', settings, cfg).label, 'writer');
+    assert.equal(resolveRoute('reader', settings, cfg).label, 'mini');
+    assert.equal(resolveRoute('editor', settings, cfg).label, 'mini');
+    assert.equal(resolveRoute('translator', settings, cfg).stProfileId, 't');
+    cfg.st = [];
+    assert.throws(() => resolveRoute('translator', settings, cfg), /不可用/);
+    cfg.independent = [];
+    assert.throws(() => resolveRoute('reader', settings, cfg), /已删除/);
+});
+
+test('reincarnation is conditional and can be disabled or replaced without changing the other prompts', () => {
+    const job = makeJob();
+    const past = () => getLessons(job).find(l => l.id === 'past');
+    assert.equal(past(), undefined);
+    job.agreements = '转生TS，前世男性，今世女性。';
+    assert.equal(past().id, 'past');
+    job.settings.flags.past = false;
+    assert.equal(past(), undefined);
+    assert.equal(getLessons(job).some(l => l.id === 'record'), false);
+});
+
+test('reader routes to selected passages and LoreCodex, writer alone sees images, translator gets only final Japanese', async () => {
+    const job = makeJob({ lookup: true, images: ['data:image/png;base64,avatar'] });
+    const calls = [];
+    const ask = async (role, messages) => {
+        calls.push(role);
+        if (role !== 'translator') assert.match(messages[0].content, /日本語/);
+        if (role === 'reader') {
+            assert.doesNotMatch(JSON.stringify(messages), /avatar/);
+            return plan;
+        }
+        if (role === 'writer') {
+            assert.match(JSON.stringify(messages), /avatar/);
+            assert.match(JSON.stringify(messages), /資料の証言/);
+            assert.match(JSON.stringify(messages), /入学前/);
+            return jp;
+        }
+        if (role === 'editor') {
+            assert.doesNotMatch(JSON.stringify(messages), /avatar/);
+            return review;
+        }
+        assert.equal(messages[1].content, jp);
+        assert.doesNotMatch(JSON.stringify(messages), /PRIVATE|入学前|資料の証言|avatar/);
+        return zh;
+    };
+    const result = await runWorkshop(job, {
+        ask, yaml, search: async queries => {
+            assert.deepEqual(queries, ['学校']);
+            calls.push('search');
+            return { evidence: '資料の証言', corpusName: '原著' };
+        },
+    });
+    assert.equal(result.draft, jp);
+    assert.match(result.text, /口数/);
+    assert.equal(result.edits.length, 1);
+    const output = await translateDraft(result.draft, translationContext(job), job.settings, { ask, yaml });
+    assert.equal(output.text, zh);
+    assert.deepEqual(calls, ['reader', 'search', 'writer', 'editor', 'translator']);
+});
+
+test('one-shot only calls the writer, and a read-only review only calls the editor', async () => {
+    const calls = [];
+    const job = makeJob({ settings: normalizeWorkshop({ mode: 'direct', edits: { prose: '特別な文体' } }) });
+    const deps = {
+        yaml, search: () => assert.fail('lookup disabled'),
+        ask: async (role, messages) => {
+            calls.push(role);
+            assert.match(messages[0].content, /特別な文体/);
+            return role === 'writer' ? jp : review;
+        },
+    };
+    assert.equal((await runWorkshop(job, deps)).text, jp);
+    assert.deepEqual(calls, ['writer']);
+    const audit = await runWorkshop({ ...job, audit: true, current: jp }, deps);
+    assert.equal(audit.draft, jp);
+    assert.deepEqual(calls, ['writer', 'editor']);
+});
+
+test('passage budget can select a late match and edits must be unique and disjoint', () => {
+    const [p] = readPassages({ a: '古い'.repeat(5100) + '学校' }, ['学校'], 2400);
+    assert.equal(p.truncated, true);
+    assert.match(p.text, /学校/);
+    const patch = applyEdits('同じ同じ唯一の語', [
+        { before: '同じ', after: 'x' }, { before: '唯一', after: '別' },
+        { before: '一の語', after: 'y' }, { before: '無い', after: 'z' },
+    ]);
+    assert.equal(patch.text, '同じ同じ別の語');
+    assert.equal(patch.skipped.length, 3);
+});
+
+test('local edits and translation keep the unselected prefix and suffix exactly', async () => {
+    const job = makeJob({ refine: true, current: '第一行\n  旧内容  \n末行', selection: { start: 4, end: 11 } });
+    const text = selectionResult(job, '新しい文');
+    assert.equal(text, '第一行\n  新しい文  \n末行');
+    const output = await translateDraft('新しい文', translationContext(job), job.settings, { yaml, ask: async (_, messages) => {
+        assert.equal(messages[1].content, '新しい文');
+        return '新内容';
+    } });
+    assert.equal(output.text, '第一行\n  新内容  \n末行');
+});
+
+test('template, multicharacter, empty schema and four-layer validation', () => {
+    const job = makeJob({ template: '{"姓名":null,"经历":{"学校":null}}', settings: normalizeWorkshop({ format: 'template' }) });
+    const text = '{"姓名":"あき","经历":{"学校":"高校"}}';
+    validateDraft(text, job, yaml);
+    assert.throws(() => validateDraft(jp, job, yaml), /模板/);
+    assert.throws(() => validateDraft(text + '\n---\n' + text, job, yaml), /一份/);
+    validateDraft(text + '\n---\n' + text, { ...job, npc: true }, yaml);
+    assert.throws(() => validateDraft(text, { ...job, schema: true }, yaml), /空模板/);
+    validateDraft(job.template, { ...job, schema: true }, yaml);
+    job.settings.format = 'layers';
+    validateDraft(JP_LAYERS.join('\n'), job);
+    validateDraft(ZH_LAYERS.join('\n'), job, null, true);
+    assert.throws(() => validateDraft(JP_LAYERS.slice(1).join('\n'), job), /缺少/);
+});
+
+test('translator cannot lose macros, fields or array elements', async () => {
+    const job = makeJob();
+    const translate = (original, reply) => translateDraft(original, translationContext(job), job.settings, { yaml, ask: async () => reply });
+    await assert.rejects(translate('{"氏名":"{{user}}"}', '{"姓名":"A"}'), /占位符/);
+    await assert.rejects(translate(jp, '{"姓名":"秋"}'), /结构/);
+    await assert.rejects(translate('{"兄弟":["一","二"]}', '{"兄弟":["一"]}'), /结构/);
+    await assert.rejects(translate('{"年":1995}', '{"年":1996}'), /结构/);
+});
+
+test('after a failed review and failed translation only the outstanding stage is billed on resume', async () => {
+    const job = makeJob({ lookup: true });
+    let saved;
+    const seen = [];
+    const replies = [plan, jp, 'broken', review, 'bad-translation', zh];
+    const attempt = async () => {
+        const state = saved ? JSON.parse(saved) : newProgress('generate', { request: 'brief' }, job.settings, job);
+        const { step } = journal(state, s => { saved = JSON.stringify(s); });
+        const deps = {
+            yaml, step,
+            ask: async role => { seen.push(role); return replies.shift(); },
+            search: async () => { seen.push('search'); return { corpusName: '原作', evidence: '本文', meta: 'OMIT' }; },
+        };
+        const result = await runWorkshop(job, deps);
+        return translateDraft(result.draft, translationContext(job), job.settings, deps);
+    };
+    await assert.rejects(attempt(), /JSON/);
+    assert.equal(JSON.parse(saved).stage, 'editor');
+    assert.equal(JSON.parse(saved).done.writer, jp);
+    assert.doesNotMatch(saved, /OMIT|PRIVATE/);
+    await assert.rejects(attempt());
+    assert.equal(JSON.parse(saved).stage, 'translator');
+    assert.equal((await attempt()).text, zh);
+    assert.equal((await attempt()).text, zh);
+    assert.deepEqual(seen, ['reader', 'search', 'writer', 'editor', 'editor', 'translator', 'translator']);
+});
+
+test('an invalid expensive draft can be corrected locally, with optional steps skipped', async () => {
+    const job = makeJob({ lookup: true });
+    const saved = newProgress('generate', {}, job.settings, job);
+    const { step, capture } = journal(saved, () => {});
+    const fail = async () => { throw new Error('offline'); };
+    await assert.rejects(runWorkshop(job, { step, ask: fail }));
+    skipStage(saved);
+    await assert.rejects(runWorkshop(job, { step, ask: fail, search: fail }));
+    skipStage(saved);
+    await assert.rejects(runWorkshop(job, { step, search: fail, yaml, ask: async () => { capture('partial'); return 'partial'; } }));
+    assert.equal(saved.partial, 'partial');
+    assert.throws(() => skipStage(saved), /不能跳过/);
+    await assert.rejects(runWorkshop(job, { step, search: fail, yaml, ask: role => role === 'writer' ? jp : fail() }));
+    assert.equal(saved.stage, 'editor');
+    skipStage(saved);
+    assert.equal((await runWorkshop(job, { step, search: fail, yaml, ask: fail })).draft, jp);
+    assert.equal(saved.partial, '');
+});
+
+test('pause preserves partial text, rejects a late completion, and never commits it', async () => {
+    const signal = new AbortController();
+    const state = newProgress('generate', {}, {}, {});
+    const { step, capture } = journal(state, () => {}, signal.signal);
+    let finish;
+    const job = step('writer', () => interruptible(() => new Promise(r => { finish = r; }), signal.signal));
+    capture('半分');
+    signal.abort();
+    finish('late');
+    capture('late');
+    await assert.rejects(job, { name: 'AbortError' });
+    assert.equal(state.done.writer, undefined);
+    assert.equal(state.partial, '半分');
+});
+
+test('storage isolates conversations, avoids storing API configs and survives quota failure in memory', () => {
+    const warn = [];
+    const unavailable = () => { throw new Error('no storage'); };
+    const a = progressStore('test-a', s => warn.push(s), unavailable);
+    const b = progressStore('test-b', () => {}, unavailable);
+    const data = newProgress('generate', {}, { routes: { key: 'secret' } }, { images: ['private'] });
+    a.save(data);
+    assert.deepEqual(a.read(), data);
+    assert.equal(b.read(), null);
+    assert.doesNotMatch(JSON.stringify(data), /secret|private/);
+    assert.equal(warn.length, 1);
+    a.clear();
+    assert.equal(a.read(), null);
+});
+
+test('ST Connection Manager streaming reports full snapshots without duplicating text', async () => {
+    const frames = [];
+    const context = { ConnectionManagerRequestService: { sendRequest: async () => async function* () {
+        yield { text: '最初' };
+        yield { text: '最初の文。' };
+    } } };
+    const text = await sendStProfileRequest({ profileId: 'one', context, useStream: true, onText: value => frames.push(value) });
+    assert.equal(text, '最初の文。');
+    assert.deepEqual(frames, ['最初', '最初の文。']);
+});
+
+
+test('length-limited JSON and streaming replies expose a correctable partial draft', async () => {
+    const { extractTextFromJsonResponse, readSSEResponse } = await import('../api-client.js');
+    const check = err => err.partialText === '名前: 秋';
+    assert.throws(() => extractTextFromJsonResponse({
+        choices: [{ message: { content: '名前: 秋' }, finish_reason: 'length' }],
+    }), check);
+    const reply = new Response('data: {"choices":[{"delta":{"content":"名前: 秋"}}]}\n\ndata: {"choices":[{"finish_reason":"length"}]}\n\n');
+    await assert.rejects(readSSEResponse(reply), check);
+});

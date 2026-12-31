@@ -1,0 +1,147 @@
+/* Loaded independently so the workshop works with native, Cozy Fox and custom themes. */
+.pw-wrapper #pw-workshop, .pw-wrapper .pw-ws-settings {
+    --ws-line: var(--SmartThemeBorderColor, rgba(145,145,145,.42));
+    --ws-soft: color-mix(in srgb, currentColor 6%, transparent);
+    --ws-accent: var(--SmartThemeQuoteColor, #65bcae);
+    min-width: 0;
+    box-sizing: border-box;
+    line-height: 1.5;
+    text-align: left;
+}
+.pw-wrapper #pw-workshop {
+    border: 1px solid var(--ws-line);
+    border-left: 3px solid var(--ws-accent);
+    background: var(--ws-soft);
+    border-radius: 10px;
+    padding: 9px 11px;
+    flex-shrink: 0;
+}
+.pw-wrapper #pw-workshop [hidden], .pw-wrapper #pw-view-workshop [hidden],
+.pw-wrapper .pw-ws-stop[hidden], .pw-wrapper #pw-ws-diff-status[hidden],
+.pw-wrapper.pw-ws-brief #pw-template-chips, .pw-wrapper.pw-ws-brief #pw-template-block-header,
+.pw-wrapper #pw-workshop.pw-ws-legacy > details, .pw-wrapper #pw-workshop.pw-ws-legacy #pw-ws-tools {
+    display: none !important;
+}
+.pw-wrapper.pw-ws-brief .pw-tags-header { justify-content: flex-end; }
+.pw-wrapper :is(#pw-workshop,.pw-ws-settings) :is(button,input,select,textarea) {
+    font: inherit;
+    box-sizing: border-box;
+    min-width: 0;
+    margin: 0;
+    color: inherit;
+    background-color: var(--pw-paper-bg, transparent);
+    border: 1px solid var(--ws-line);
+    border-radius: 7px;
+    padding: 5px 8px;
+    min-height: 34px;
+    max-width: 100%;
+}
+.pw-wrapper :is(#pw-workshop,.pw-ws-settings) select { padding-right: 22px; cursor: pointer; }
+.pw-wrapper :is(#pw-workshop,.pw-ws-settings) option {
+    background: var(--SmartThemeBlurTintColor, #222);
+    color: var(--SmartThemeBodyColor, #eee);
+}
+.pw-wrapper :is(#pw-workshop,.pw-ws-settings) button, .pw-wrapper .pw-ws-stop {
+    width: auto;
+    cursor: pointer;
+    background: var(--ws-soft);
+    white-space: nowrap;
+}
+.pw-wrapper :is(#pw-workshop,.pw-ws-settings) button:hover { border-color: var(--ws-accent); }
+.pw-wrapper :is(#pw-workshop,.pw-ws-settings) textarea {
+    display: block;
+    width: 100%;
+    resize: vertical;
+    line-height: 1.65;
+    margin: 6px 0;
+}
+.pw-wrapper .pw-ws-row, .pw-wrapper .pw-ws-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.pw-wrapper .pw-ws-bar select { flex: 1 1 100px; }
+.pw-wrapper .pw-ws-muted, .pw-wrapper .pw-ws-settings small {
+    display: block;
+    opacity: .8;
+    font-size: .87em;
+    overflow-wrap: anywhere;
+    font-weight: normal;
+    margin-top: 3px;
+}
+.pw-wrapper #pw-ws-tools { justify-content: flex-start; margin-top: 4px; }
+.pw-wrapper :is(#pw-workshop,.pw-ws-settings) summary {
+    cursor: pointer;
+    padding: 4px 0;
+    overflow-wrap: anywhere;
+}
+.pw-wrapper #pw-ws-log > div, .pw-wrapper #pw-ws-original {
+    padding: 4px 8px;
+    border-radius: 7px;
+    background-color: var(--ws-soft);
+}
+.pw-wrapper #pw-ws-log pre {
+    font: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 250px;
+    overflow-y: auto;
+}
+.pw-wrapper #pw-ws-log p { margin: 4px 0; overflow-wrap: anywhere; }
+.pw-wrapper :is(#pw-ws-selection,#pw-ws-live) {
+    padding: 6px 0;
+    border-top: 1px solid var(--ws-line);
+}
+.pw-wrapper .pw-ws-row span { flex: 1 1 120px; overflow-wrap: anywhere; }
+.pw-wrapper .pw-ws-stop { color: var(--pw-danger, #ee7474) !important; }
+.pw-wrapper .pw-ws-settings { padding: 4px 8px 28px; gap: 10px; }
+.pw-wrapper .pw-ws-settings > * { flex-shrink: 0; }
+.pw-wrapper .pw-ws-settings h3 { font-size: 1.09em; margin: 6px 0 0; }
+.pw-wrapper .pw-ws-roles, .pw-wrapper .pw-ws-lessons {
+    display: grid;
+    grid-template-columns: repeat(auto-fit,minmax(min(280px,100%),1fr));
+    gap: 10px;
+}
+.pw-wrapper .pw-ws-roles > label, .pw-wrapper .pw-ws-lesson, .pw-wrapper #pw-ws-style {
+    padding: 10px;
+    background: var(--ws-soft);
+    border: 1px solid var(--ws-line);
+    border-radius: 10px;
+    margin: 0;
+    min-width: 0;
+}
+.pw-wrapper .pw-ws-roles > label { display: flex; flex-direction: column; gap: 6px; }
+.pw-wrapper .pw-ws-roles select, .pw-wrapper .pw-ws-roles input { width: 100%; }
+.pw-wrapper .pw-ws-checks label { display: flex; align-items: center; gap: 8px; }
+.pw-wrapper .pw-ws-checks input[type=checkbox] { min-height: 16px; width: 16px; flex: none; }
+.pw-wrapper .pw-ws-lesson { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-content: start; }
+.pw-wrapper .pw-ws-lesson select { align-self: start; }
+.pw-wrapper .pw-ws-lesson details[open] { grid-column: 1/-1; }
+.pw-wrapper .pw-ws-lesson summary { font-weight: 600; }
+.pw-wrapper.pw-ws-busy :is(.pw-mode-toggle-group,#pw-btn-refine,.pw-tags-actions,.pw-footer,#pw-btn-load-current,.pw-tab,#pw-chat-infer-row,#pw-lorecodex-section) {
+    pointer-events: none;
+    opacity: .6;
+}
+.pw-wrapper.pw-ws-busy .pw-diff-actions { flex-wrap: wrap; }
+.pw-wrapper #pw-ws-diff-status { overflow-wrap: anywhere; }
+@media (max-width: 580px) {
+    .pw-wrapper:has(#pw-workshop) .pw-tab { flex: 1 0 auto; padding: 7px 6px; justify-content: center; }
+    .pw-wrapper #pw-workshop { padding: 7px; }
+    .pw-wrapper .pw-ws-bar { font-size: .92em; }
+    .pw-wrapper .pw-ws-bar select { flex-basis: 80px; padding-left: 4px; }
+    .pw-wrapper .pw-ws-bar button { padding: 5px; }
+    .pw-wrapper:has(#pw-workshop) .pw-header-subtitle { display: none; }
+}
+.pw-wrapper #pw-ws-paused {
+    border-top: 1px solid var(--ws-line);
+    padding: 8px 0;
+    overflow-wrap: anywhere;
+}
+.pw-wrapper #pw-ws-paused p { font-size: .88em; margin: 4px 0 8px; }
+.pw-wrapper #pw-ws-paused .pw-ws-row { justify-content: flex-start; }
+.pw-wrapper #pw-ws-paused details { margin-bottom: 8px; }
+.pw-wrapper #pw-ws-resume { border-color: var(--ws-accent); font-weight: bold; }
+.pw-wrapper #pw-workshop.pw-ws-legacy > :is(#pw-ws-paused,#pw-ws-live) { display: none; }
+.pw-wrapper.pw-ws-busy :is(#pw-clear,#pw-toggle-edit-template,#pw-lorecodex-section) { pointer-events:none; }

@@ -23,8 +23,10 @@ import {
     retrieveLoreCodexContext,
 } from "./lorecodex-bridge.js";
 
+import { attachWorkshop } from "./agent-controller.js";
+
 const extensionName = "st-persona-weaver";
-const CURRENT_VERSION = "3.5.0";
+const CURRENT_VERSION = "4.0.0";
 
 const UPDATE_CHECK_URL = "https://raw.githubusercontent.com/yunx738/st-persona-weaver/main/manifest.json";
 
@@ -771,7 +773,7 @@ async function collectContextData() {
                     const savedSelection = loadWiSelection(bookName);
                     const entries = await getWorldBookEntries(bookName);
                     let enabledEntries = [];
-                    if (savedSelection && savedSelection.length > 0) {
+                    if (Array.isArray(savedSelection)) {
                         enabledEntries = entries.filter(e => savedSelection.includes(String(e.uid)));
                     } else {
                         enabledEntries = entries.filter(e => e.enabled);
@@ -1452,7 +1454,7 @@ function saveHistory(item) {
     if (!item.title || item.title === "未命名") {
         const context = getContext();
         const userName = $('.persona_name').first().text().trim() || "User";
-        const charName = context.characters[context.characterId]?.name || "Char";
+        const charName = context.characters?.[context.characterId]?.name || "Char";
         
         if (item.data && item.data.type === 'template') {
             item.title = mode === 'npc' ? `NPC模版 (${charName})` : `User模版 (${charName})`;
@@ -1893,7 +1895,142 @@ function renderAvatarMgmt() {
     });
 }
 
+let desk;
+
+function currentDeskInfo() {
+    const npc = uiStateCache.generationMode === 'npc';
+    const data = npc ? npcContext : userContext;
+    return {
+        npc, data, key: npc ? STORAGE_KEY_DATA_NPC : STORAGE_KEY_DATA_USER,
+        customTemplate: data.template !== (npc ? defaultNpcTemplate : defaultYamlTemplate),
+        schema: isEditingTemplate,
+        framework: !isEditingTemplate && uiStateCache.loreCodex?.useFramework,
+        chat: !isEditingTemplate && uiStateCache.chatHistory?.enabled,
+    };
+}
+
+function deskCatalog() {
+    const state = loadState().localConfig || {};
+    const selected = $('#pw-api-profile-select').val();
+    const current = {
+        apiSource: $('#pw-api-source').val() || 'main',
+        stProfileId: $('#pw-st-profile-select').val() || '',
+        indepApiUrl: $('#pw-api-url').val(),
+        indepApiKey: $('#pw-api-key').val(),
+        indepApiModel: getResolvedIndepModel(),
+    };
+    // Include the connection being edited even before the legacy debounce flushes.
+    const independent = (state.apiProfiles || []).map(p => String(p.id) !== selected ? p : {
+        ...p, name: $('#pw-api-profile-name').val() || p.name,
+        url: current.indepApiUrl, key: current.indepApiKey, model: current.indepApiModel,
+    });
+    return { current, independent, st: getStConnectionProfiles() };
+}
+
+async function requestRole(role, messages, config, signal, useStream, onDelta, onText) {
+    const limit = role === 'reader' ? 1200 : role === 'editor' ? 2400 : 0;
+    if (config.apiSource === 'independent') {
+        const model = config.indepApiModel;
+        return sendIndependentRequest({
+            url: config.indepApiUrl, apiKey: config.indepApiKey, model,
+            messages, signal, useStream, onDelta, temperature: limit ? 0.3 : 1,
+            maxTokens: limit || resolveMaxTokens(model, isAnthropicEndpoint(config.indepApiUrl)),
+        });
+    }
+    if (config.apiSource === 'st_profile') {
+        return sendStProfileRequest({
+            profileId: config.stProfileId, messages, maxTokens: limit || 8192, useStream, signal, onText, context: getContext(),
+        });
+    }
+    return sendMainApiRequest({ messages, useStream, tavernHelper: window.TavernHelper || null, context: getContext() });
+}
+
+async function prepareDesk(job, signal) {
+    const userName = getActiveUserName();
+    const st = getContext();
+    const charName = st.characters?.[st.characterId]?.name || window.TavernHelper?.getCharData?.('current')?.name || 'Char';
+    const lore = normalizeLoreCodexConfig(uiStateCache.loreCodex);
+    const template = getCurrentTemplate();
+    const images = [];
+    if (!job.schema && !job.audit) {
+        for (const id of uiStateCache.avatarRef?.selectedIds || []) {
+            const url = id === '__user_current__' ? currentUserAvatarBase64 : avatarImagesCache.find(i => i.id === id)?.base64;
+            if (url) images.push(url);
+        }
+    }
+    const sources = { ['キャラクターカード · ' + charName]: getCharacterInfoText() };
+    if ((job.chat || job.npc || job.framework) && !job.schema) sources['プレイヤー · ' + userName] = getActivePersonaDescription();
+    if (job.chat) sources['会話記録'] = (await fetchChatHistoryFiltered()).text;
+    const refs = await collectContextData();
+    sources['世界設定'] = refs.wi;
+    if (!job.schema) sources['選択した冒頭'] = refs.greetings;
+    const guidance = {
+        inspiration_oc: '参考作からは書き方だけを借り、人名、設定、出来事は新しく考える。',
+        fanfic_creation: '原作に登場する人物や世界を、今回の改変と開幕の時点に合わせて描く。',
+        fanfic_user_oc: '原作の世界に暮らすオリジナル人物を描く。原作主人公の人生をそのまま移さない。',
+    };
+    return {
+        userName, charName, sources, images, template, lookup: lore.enabled && !job.schema,
+        loreInstruction: (lore.enabled || job.framework) && !job.schema ? guidance[lore.mode] : '',
+        async search(queries) {
+            return retrieveLoreCodexContext({
+                config: lore, charName, userName, isNpcMode: job.npc, signal,
+                userRequest: job.request, agentQueries: queries,
+            });
+        },
+    };
+}
+
+function openWorkshop() {
+    const root = document.querySelector('#pw-workshop')?.closest('.pw-wrapper');
+    if (!root) return;
+    desk = attachWorkshop(root, {
+        catalog: deskCatalog, info: currentDeskInfo, save: safeLocalStorageSet, prepare: prepareDesk,
+        request: requestRole, stream: getIndepStreamEnabled, timeout: getIndepTimeoutSec,
+        yaml: async () => (await import('../../../../lib.js')).yaml,
+        identity() {
+            const ctx = getContext();
+            return JSON.stringify([ctx.characters?.[ctx.characterId]?.avatar || ctx.characterId, ctx.chatId ?? ctx.getCurrentChatId?.(),
+                getActiveUserName(), uiStateCache.generationMode, isEditingTemplate]);
+        },
+        warn: msg => toastr.warning(_esc(msg)),
+        lock(value) {
+            isProcessing = value;
+            if (value) {
+                const { data, key } = currentDeskInfo();
+                data.request = $('#pw-request').val();
+                data.result = $('#pw-result-text').val();
+                data.hasResult = $('#pw-result-area').css('display') !== 'none';
+                safeLocalStorageSet(key, JSON.stringify(data));
+            }
+        },
+        busy: () => isProcessing,
+        raw: value => { lastRawResponse = value; },
+        write(value) {
+            const { data, key } = currentDeskInfo();
+            data.request = $('#pw-request').val();
+            data.result = value;
+            data.hasResult = true;
+            safeLocalStorageSet(key, JSON.stringify(data));
+            $('#pw-result-area').show();
+            $('#pw-request').addClass('minimized');
+            $('#pw-result-text').val(value).trigger('input');
+            if (isEditingTemplate) $('#pw-btn-apply-template').show();
+        },
+        diff(oldText, next, retry) {
+            renderDiffComparison(oldText, next);
+            $('#pw-diff-reroll').toggle(retry);
+            $('#pw-diff-overlay').css('display', 'flex');
+        },
+    });
+}
+
+
 async function openCreatorPopup() {
+    if (document.querySelector('#pw-workshop')) return;
+    desk?.cancel();
+    desk = null;
+    isEditingTemplate = false;
     const context = getContext();
     loadData();
 
@@ -1983,6 +2120,7 @@ async function openCreatorPopup() {
         <div class="pw-top-bar"><div class="pw-title">${headerTitle}</div></div>
         <div class="pw-tabs">
             <div class="pw-tab active" data-tab="editor">人设</div>
+            <div class="pw-tab" data-tab="workshop">工坊</div>
             <div class="pw-tab" data-tab="context">参考</div> 
             <div class="pw-tab" data-tab="api">API</div>
             <div class="pw-tab" data-tab="system">系统</div>
@@ -1990,6 +2128,7 @@ async function openCreatorPopup() {
         </div>
     </div>
 
+    <div id="pw-view-workshop" class="pw-view"></div>
     <!-- Editor View -->
     <div id="pw-view-editor" class="pw-view active">
         <div class="pw-scroll-area">
@@ -2006,6 +2145,7 @@ async function openCreatorPopup() {
                 <div class="pw-load-btn" id="pw-btn-load-current">载入已有人设</div>
             </div>
 
+            <section id="pw-workshop" aria-label="真寻人设工坊"></section>
             <div>
                 <div class="pw-tags-header">
                     <span class="pw-tags-label" id="pw-template-block-header" style="cursor:pointer; user-select:none;">
@@ -2029,7 +2169,7 @@ async function openCreatorPopup() {
                         </div>
                         <div class="pw-mini-btn" id="pw-reset-template-small" title="恢复为该模式的默认模版" style="margin-left:auto; padding:2px 8px; font-size:0.8em; border:none; background:transparent; opacity:0.6;"><i class="fa-solid fa-rotate-left"></i></div>
                     </div>
-                    <textarea id="pw-template-text" class="pw-template-textarea">${activeData.template}</textarea>
+                    <textarea id="pw-template-text" class="pw-template-textarea">${_esc(activeData.template || '')}</textarea>
                     <div class="pw-template-footer">
                         <button class="pw-mini-btn" id="pw-save-template">保存模版</button>
                     </div>
@@ -2101,12 +2241,12 @@ async function openCreatorPopup() {
                 </div>
             </div>
 
-            <textarea id="pw-request" class="pw-textarea pw-auto-height" placeholder="在此输入要求，或点击上方模版块插入参考结构（无需全部填满）...">${activeData.request}</textarea>
+            <textarea id="pw-request" class="pw-textarea pw-auto-height" placeholder="在此输入要求，或点击上方模版块插入参考结构（无需全部填满）...">${_esc(activeData.request || '')}</textarea>
             <button id="pw-btn-gen" class="pw-btn gen"><i class="fa-solid ${chatHistEnabled ? 'fa-comments' : 'fa-wand-magic-sparkles'}"></i> ${chatHistEnabled ? '聊天推断生成' : (isNpc ? '生成 NPC 设定' : '生成 User 设定')}</button>
 
             <div id="pw-result-area" style="display:${activeData.hasResult ? 'block' : 'none'}; margin-top:15px;">
                 <div class="pw-relative-container">
-                    <textarea id="pw-result-text" class="pw-result-textarea pw-auto-height" placeholder="生成的结果将显示在这里..." style="min-height: 200px;">${activeData.result}</textarea>
+                    <textarea id="pw-result-text" class="pw-result-textarea pw-auto-height" placeholder="生成的结果将显示在这里..." style="min-height: 200px;">${_esc(activeData.result || '')}</textarea>
                 </div>
                 
                 <div class="pw-refine-toolbar">
@@ -2150,6 +2290,8 @@ async function openCreatorPopup() {
         </div>
 
         <div class="pw-diff-actions">
+            <span id="pw-ws-diff-status" role="status" hidden></span>
+            <button type="button" id="pw-ws-stop-diff" class="pw-ws-stop" hidden>停止</button>
             <button class="pw-btn primary" id="pw-diff-reroll" title="使用相同的提示词重新生成"><i class="fa-solid fa-rotate-right"></i> 重新生成</button>
             <div style="flex:1;"></div>
             <button class="pw-btn danger" id="pw-diff-cancel"><i class="fa-solid fa-xmark"></i> 放弃</button>
@@ -2576,6 +2718,7 @@ const savedTheme = uiStateCache.theme || 'style.css';
     if (chatConf.enabled) {
         $('#pw-chat-infer-main-toggle').prop('checked', true).trigger('change');
     }
+    openWorkshop();
 }
 
 // ============================================================================
@@ -2605,7 +2748,9 @@ function computeDiffBlocks(oldText, newText) {
     const newArr = tokenize(newText);
     let m = oldArr.length, n = newArr.length;
 
-    let dp = Array(m + 1).fill(0).map(() => Array(n + 1).fill(0));
+    // Bound the comparison matrix on mobile for unusually long, unrelated manuscripts.
+    if (m * n > 1500000) return [{ type: 'diff', oldText, newText, active: 'new' }];
+    let dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
     for (let i = 1; i <= m; i++) {
         for (let j = 1; j <= n; j++) {
             if (oldArr[i - 1] === newArr[j - 1]) dp[i][j] = dp[i - 1][j - 1] + 1;
@@ -2706,8 +2851,71 @@ function bindEvents() {
         context.eventSource.on(context.eventTypes.MOVABLE_PANELS_RESET, addPersonaButton);
     }
     window.openPersonaWeaver = openCreatorPopup;
+    if (!document.getElementById('pw-agent-css')) {
+        const css = document.createElement('link');
+        css.rel = 'stylesheet';
+        css.id = 'pw-agent-css';
+        css.href = new URL('./agent.css?v=' + CURRENT_VERSION, import.meta.url).href;
+        document.head.append(css);
+    }
+    $(document).on('change.pw', '#pw-api-source,#pw-api-profile-select,#pw-api-model-select,#pw-api-model-manual,#pw-st-profile-select,#pw-lorecodex-framework-toggle,#pw-chat-infer-main-toggle', () => {
+        queueMicrotask(() => desk?.refresh());
+    });
+    $(document).on('click.pw', '#pw-toggle-edit-template,#pw-save-template,.pw-tab', () => {
+        if (!isProcessing) queueMicrotask(() => desk?.refresh());
+    });
+    $(document).on('input.pw', '#pw-result-text', () => {
+        if (desk) $('#pw-ws-audit').prop('hidden', !desk.active || isEditingTemplate || !$('#pw-result-text').val()?.trim());
+    });
 // --- [新增] API 预设表单管理事件 ---
-    
+
+    // Save the form before switching profiles, even inside the normal debounce.
+    function saveApiSettings() {
+        // Check if API settings exist before saving legacy
+        if ($('#pw-api-url').length > 0) {
+            const currentSaved = loadState();
+            let currentLc = currentSaved.localConfig || {};
+
+            currentLc.apiSource = $('#pw-api-source').val();
+            currentLc.stProfileId = $('#pw-st-profile-select').val() || '';
+            currentLc.indepApiUrl = String($('#pw-api-url').val() || '').trim();
+            currentLc.indepApiKey = String($('#pw-api-key').val() || '').trim();
+            currentLc.indepApiModel = getResolvedIndepModel();
+            const timeoutInput = parseInt($('#pw-indep-timeout').val(), 10);
+            if (timeoutInput > 0) currentLc.indepTimeout = Math.min(1800, Math.max(30, timeoutInput));
+            const $streamEl = $('#pw-indep-stream');
+            if ($streamEl.length) currentLc.indepStream = $streamEl.prop('checked');
+            // max_tokens 现在由 resolveMaxTokens() 按模型名自动推断，不再有 UI 可配置
+            currentLc.extraBooks = window.pwExtraBooks || [];
+
+            // --- 自动热保存至当前选中配置 ---
+            const activeId = $('#pw-api-profile-select').val();
+            const currentName = $('#pw-api-profile-name').val() || "未命名配置";
+
+            if (activeId && activeId !== 'custom') {
+                if (!currentLc.apiProfiles) currentLc.apiProfiles =[];
+                const prof = currentLc.apiProfiles.find(p => p.id === activeId);
+                if (prof) {
+                    prof.name = currentName;
+                    prof.url = currentLc.indepApiUrl;
+                    prof.key = currentLc.indepApiKey;
+                    prof.model = currentLc.indepApiModel;
+
+                    $(`#pw-api-profile-select option[value="${activeId}"]`).text(currentName);
+                }
+                currentLc.activeApiProfileId = activeId;
+            } else {
+                currentLc.activeApiProfileId = 'custom';
+            }
+
+            currentSaved.localConfig = currentLc;
+            saveState(currentSaved);
+        }
+    }
+    $(document).on('change.pw', '#pw-api-url,#pw-api-key,#pw-api-profile-name,#pw-api-model-manual,#pw-api-model-select,#pw-api-source,#pw-st-profile-select', () => {
+        queueMicrotask(saveApiSettings);
+    });
+
     // 1. 新建配置 (生成空白档并自动选中)
     $(document).on('click.pw', '#pw-api-profile-add', function(e) {
         e.preventDefault();
@@ -2802,18 +3010,18 @@ function bindEvents() {
     // --- Mode Switcher (Pill Style - Isolated Data) ---
     $(document).on('click.pw', '.pw-mode-item', function() {
         const mode = $(this).data('mode');
-        if (mode === uiStateCache.generationMode) return;
+        if (isProcessing || mode === uiStateCache.generationMode) return;
         
         // 1. Save current data to context object
         const curReq = $('#pw-request').val();
         const curRes = $('#pw-result-text').val();
         const curTmpl = $('#pw-template-text').val();
-        const hasRes = $('#pw-result-area').is(':visible');
+        const hasRes = $('#pw-result-area').css('display') !== 'none';
 
         if (uiStateCache.generationMode === 'npc') {
-            npcContext = { template: curTmpl, request: curReq, result: curRes, hasResult: hasRes };
+            npcContext = { ...npcContext, template: curTmpl, request: curReq, result: curRes, hasResult: hasRes };
         } else {
-            userContext = { template: curTmpl, request: curReq, result: curRes, hasResult: hasRes };
+            userContext = { ...userContext, template: curTmpl, request: curReq, result: curRes, hasResult: hasRes };
         }
         
         // 2. Switch Mode
@@ -2861,6 +3069,7 @@ function bindEvents() {
         }
         updateChatInferBadge();
         renderAvatarStrip();
+        desk?.switchContext();
     });
 
     // --- Header Toggles (Prompt) ---
@@ -3126,6 +3335,7 @@ function bindEvents() {
     });
 
     $(document).on('click.pw', '#pw-toggle-edit-template', () => {
+        if (isProcessing) return;
         isEditingTemplate = !isEditingTemplate;
         const tmpl = getCurrentTemplate();
         const isNpc = uiStateCache.generationMode === 'npc';
@@ -3367,6 +3577,12 @@ function bindEvents() {
         const start = activeEl.selectionStart;
         const end = activeEl.selectionEnd;
         const selectedText = activeEl.value.substring(start, end).trim();
+        if (selectedText && desk?.active && activeEl.id === 'pw-result-text') {
+            desk.setSelection(activeEl);
+            $('#pw-refine-input').focus();
+            $('#pw-float-quote-btn').hide();
+            return;
+        }
         if (selectedText) {
             let $input = $('#pw-refine-input');
             if ($input && $input.length) {
@@ -3399,7 +3615,7 @@ function bindEvents() {
 
             const curReq = $('#pw-request').val();
             const curRes = $('#pw-result-text').val();
-            const hasRes = $('#pw-result-area').is(':visible');
+            const hasRes = $('#pw-result-area').css('display') !== 'none';
 
             if (uiStateCache.generationMode === 'npc') {
                 npcContext.request = curReq;
@@ -3413,46 +3629,7 @@ function bindEvents() {
 
             saveData(); 
             
-            // Check if API settings exist before saving legacy
-            if ($('#pw-api-url').length > 0) {
-                const currentSaved = loadState();
-                let currentLc = currentSaved.localConfig || {};
-
-                currentLc.apiSource = $('#pw-api-source').val();
-                currentLc.stProfileId = $('#pw-st-profile-select').val() || '';
-                currentLc.indepApiUrl = String($('#pw-api-url').val() || '').trim();
-                currentLc.indepApiKey = String($('#pw-api-key').val() || '').trim();
-                currentLc.indepApiModel = getResolvedIndepModel();
-                const timeoutInput = parseInt($('#pw-indep-timeout').val(), 10);
-                if (timeoutInput > 0) currentLc.indepTimeout = Math.min(1800, Math.max(30, timeoutInput));
-                const $streamEl = $('#pw-indep-stream');
-                if ($streamEl.length) currentLc.indepStream = $streamEl.prop('checked');
-                // max_tokens 现在由 resolveMaxTokens() 按模型名自动推断，不再有 UI 可配置
-                currentLc.extraBooks = window.pwExtraBooks || [];
-
-                // --- 自动热保存至当前选中配置 ---
-                const activeId = $('#pw-api-profile-select').val();
-                const currentName = $('#pw-api-profile-name').val() || "未命名配置";
-                
-                if (activeId && activeId !== 'custom') {
-                    if (!currentLc.apiProfiles) currentLc.apiProfiles =[];
-                    const prof = currentLc.apiProfiles.find(p => p.id === activeId);
-                    if (prof) {
-                        prof.name = currentName;
-                        prof.url = currentLc.indepApiUrl;
-                        prof.key = currentLc.indepApiKey;
-                        prof.model = currentLc.indepApiModel;
-                        
-                        $(`#pw-api-profile-select option[value="${activeId}"]`).text(currentName);
-                    }
-                    currentLc.activeApiProfileId = activeId;
-                } else {
-                    currentLc.activeApiProfileId = 'custom';
-                }
-
-                currentSaved.localConfig = currentLc;
-                saveState(currentSaved);
-            }
+            saveApiSettings();
         }, 1200); 
     };           
     
@@ -3535,6 +3712,7 @@ function bindEvents() {
    // ================== 1. 润色按钮逻辑 (主界面) ==================
     $(document).on('click.pw', '#pw-btn-refine', async function (e) {
         e.preventDefault();
+        if (desk?.active) return desk.run('refine');
         if (isProcessing) return;
         isProcessing = true;
 
@@ -3593,6 +3771,7 @@ function bindEvents() {
     // ================== 2. 重 Roll 按钮逻辑 (Diff界面内) ==================
     $(document).on('click.pw', '#pw-diff-reroll', async function (e) {
         e.preventDefault();
+        if (desk?.active) return desk.run('reroll');
         if (isProcessing) return;
         if (!lastRefineRequest) {
             toastr.warning("未找到上一次的润色要求");
@@ -3643,17 +3822,32 @@ function bindEvents() {
 
     $(document).on('click.pw', '#pw-diff-confirm', function () {
         const finalContent = assembleDiffResult();
+        if (desk?.diffOpen) {
+            try {
+                desk.confirm(finalContent);
+                $('#pw-diff-overlay').hide();
+                $('#pw-diff-reroll').show();
+                desk.refresh();
+                toastr.success('修改已应用');
+            } catch (error) { toastr.warning(error.message); }
+            return;
+        }
         $('#pw-result-text').val(finalContent).trigger('input');
         $('#pw-diff-overlay').fadeOut();
         saveCurrentState();
         toastr.success("修改已应用");
     });
 
-    $(document).on('click.pw', '#pw-diff-cancel', () => $('#pw-diff-overlay').fadeOut());
+    $(document).on('click.pw', '#pw-diff-cancel', () => {
+        desk?.cancelDiff();
+        $('#pw-diff-overlay').hide();
+        $('#pw-diff-reroll').show();
+    });
 
     // Generate Persona / Template
     $(document).on('click.pw', '#pw-btn-gen', async function (e) {
         e.preventDefault();
+        if (desk?.active) return desk.run('generate');
         
         if (isProcessing) return;
         isProcessing = true;
@@ -3672,9 +3866,6 @@ function bindEvents() {
         
         await forcePaint();
         
-        $('#pw-refine-input').val('');
-        $('#pw-result-text').val('');
-
         try {
             const contextData = await collectContextData();
             const apiSourceVal = $('#pw-api-source').val();
@@ -3693,6 +3884,7 @@ function bindEvents() {
                 indepApiModel: modelVal
             };
             const text = await runGeneration(config, config, isTemplateGen);
+            $('#pw-refine-input').val('');
             $('#pw-result-text').val(text);
             $('#pw-result-area').fadeIn();
             $('#pw-request').addClass('minimized');
@@ -3844,10 +4036,16 @@ function bindEvents() {
     });
 
     $(document).on('click.pw', '#pw-clear', function () {
-        if (confirm("确定清空？")) {
+        if (isProcessing) return;
+        if (confirm("清空本次要求、稿件和未完成进度？写作约定会保留。")) {
+            const { data, key } = currentDeskInfo();
+            delete data.manuscript;
+            Object.assign(data, { request: '', result: '', hasResult: false });
+            safeLocalStorageSet(key, JSON.stringify(data));
+            desk?.clear();
             $('#pw-request').val('').removeClass('minimized');
             $('#pw-result-area').hide();
-            $('#pw-result-text').val('');
+            $('#pw-result-text').val('').trigger('input');
             saveCurrentState();
         }
     });
@@ -3862,7 +4060,9 @@ function bindEvents() {
             title: "", 
             data: { 
                 name: "Persona", 
-                resultText: text || "(无)", 
+                resultText: text || "(无)",
+                manuscript: structuredClone(currentDeskInfo().data.manuscript),
+                agreements: currentDeskInfo().data.agreements,
                 type: 'persona'
             } 
         });
@@ -4447,7 +4647,7 @@ const renderTemplateChips = () => {
     const $container = $('#pw-template-chips').empty();
     const blocks = parseYamlToBlocks(getCurrentTemplate());
     blocks.forEach((content, key) => {
-        const $chip = $(`<div class="pw-tag-chip"><i class="fa-solid fa-cube" style="opacity:0.5; margin-right:4px;"></i><span>${key}</span></div>`);
+        const $chip = $(`<div class="pw-tag-chip"><i class="fa-solid fa-cube" style="opacity:0.5; margin-right:4px;"></i><span>${_esc(key)}</span></div>`);
         $chip.on('click', () => {
             const $text = $('#pw-request');
             const cur = $text.val();
@@ -4466,7 +4666,7 @@ const renderTemplateChips = () => {
 
 // [Fix 7] History Filter Logic Update
 const renderHistoryList = () => {
-    loadData();
+    try { historyCache = JSON.parse(localStorage.getItem(STORAGE_KEY_HISTORY)) || []; } catch { historyCache = []; }
     const $list = $('#pw-history-list').empty();
     
     const $filterChar = $('#pw-hist-filter-char');
@@ -4589,7 +4789,13 @@ const renderHistoryList = () => {
                 }
                 toastr.success("已加载选中的模版");
             } else {
+                const { data, key } = currentDeskInfo();
+                data.manuscript = item.data?.manuscript;
+                data.agreements = item.data?.agreements || '';
+                Object.assign(data, { request: item.request, result: previewText, hasResult: true });
+                safeLocalStorageSet(key, JSON.stringify(data));
                 $('#pw-request').val(item.request); $('#pw-result-text').val(previewText); $('#pw-result-area').show();
+                desk?.switchContext();
                 $('#pw-request').addClass('minimized');
                 $('.pw-tab[data-tab="editor"]').click();
             }
@@ -4680,7 +4886,7 @@ function renderApiProfiles() {
         $select.append('<option value="custom">-- 暂无已保存配置 --</option>');
     } else {
         profiles.forEach(p => {
-            $select.append(`<option value="${p.id}">${p.name}</option>`);
+            $select.append(new Option(p.name, p.id));
         });
         $select.append('<option value="custom">-- 临时使用 (不保存) --</option>');
     }
