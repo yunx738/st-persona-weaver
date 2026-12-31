@@ -10,16 +10,10 @@ export function attachWorkshop(root, host) {
     const el = id => root.querySelector('#pw-' + id);
     const text = el('result-text');
     let active, pending, previous;
+    let disposed = false;
     const panel = mountWorkshop(root, { ...host, run, cancel: () => active?.abort() });
     const japanese = el('ws-japanese');
     const storage = () => progressStore(host.identity(), host.warn);
-    const observer = new MutationObserver(() => {
-        if (!root.isConnected) {
-            active?.abort();
-            observer.disconnect();
-        }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
     el('ws-stop-diff').onclick = () => active?.abort();
     function restore() {
         if (!active && root.isConnected) panel.paused(storage().read());
@@ -77,7 +71,7 @@ export function attachWorkshop(root, host) {
     }
 
     async function run(action, change) {
-        if (active || host.busy()) return;
+        if (disposed || active || host.busy()) return;
         const store = storage();
         const saved = store.read();
         if (action === 'savePartial') {
@@ -136,6 +130,7 @@ export function attachWorkshop(root, host) {
         const { step } = book;
         active = controller;
         book.persist();
+        signal.addEventListener('abort', book.persist, { once: true });
         window.addEventListener('pagehide', book.persist);
         host.lock(true);
         panel.setBusy(true);
@@ -277,6 +272,7 @@ export function attachWorkshop(root, host) {
             }
             if (cmd.refine && !reroll) el('refine-input').value = '';
         } catch (error) {
+            if (disposed) return;
             book.persist();
             if (!root.isConnected) return;
             if (signal.aborted) panel.status('已暂停，可从中断处继续。');
@@ -286,10 +282,11 @@ export function attachWorkshop(root, host) {
                 host.warn(msg);
             }
         } finally {
+            signal.removeEventListener('abort', book.persist);
             window.removeEventListener('pagehide', book.persist);
             active = null;
-            host.lock(false);
-            if (root.isConnected) {
+            if (!disposed) host.lock(false);
+            if (!disposed && root.isConnected) {
                 panel.setBusy(false);
                 restore();
                 if (!el('ws-paused').hidden && !pending) el('ws-paused').scrollIntoView({ block: 'nearest' });
@@ -304,6 +301,13 @@ export function attachWorkshop(root, host) {
         clear() { storage().clear(); panel.switchContext(); restore(); },
         cancelDiff: closeDiff,
         get diffOpen() { return !!pending; },
-        cancel() { active?.abort(); },
+        dispose() {
+            if (disposed) return;
+            disposed = true;
+            if (active) {
+                active.abort();
+                host.lock(false);
+            }
+        },
     };
 }

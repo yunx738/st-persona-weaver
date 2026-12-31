@@ -1,11 +1,11 @@
 {
     "display_name": "Persona Weaver (User人设生成器)",
     "name": "st-persona-weaver",
-    "version": "4.0.1",
+    "version": "4.0.2",
     "author": "Yellows & AI",
     "description": "日语人设工坊，分配读稿、主笔、审稿与中文翻译模型，支持单次直出与 LoreCodex。",
     "js": "index.js",
     "css": "style.css",
     "type": "extension",
-    "notes": "v4.0.1\n人设栏目与模板不同时照常审稿、翻译。旧版卡在主笔的稿件，点「用现稿继续」即可接着处理，无需重新请求主笔。也可以直接粘贴日文稿单独翻译。"
+    "notes": "v4.0.2\n修复 Luker 关闭人设生成器后无法再次打开的问题。关闭时保存刚输入的内容，暂停进行中的工坊任务，再次打开后可继续。"
 }

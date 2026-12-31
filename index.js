@@ -24,9 +24,10 @@ import {
 } from "./lorecodex-bridge.js";
 
 import { attachWorkshop } from "./agent-controller.js";
+import { trackPopup } from "./popup-session.js";
 
 const extensionName = "st-persona-weaver";
-const CURRENT_VERSION = "4.0.1";
+const CURRENT_VERSION = "4.0.2";
 
 const UPDATE_CHECK_URL = "https://raw.githubusercontent.com/yunx738/st-persona-weaver/main/manifest.json";
 
@@ -1896,6 +1897,8 @@ function renderAvatarMgmt() {
 }
 
 let desk;
+let creatorPopup;
+let flushPendingSave;
 
 function currentDeskInfo() {
     const npc = uiStateCache.generationMode === 'npc';
@@ -1981,9 +1984,7 @@ async function prepareDesk(job, signal) {
     };
 }
 
-function openWorkshop() {
-    const root = document.querySelector('#pw-workshop')?.closest('.pw-wrapper');
-    if (!root) return;
+function openWorkshop(root) {
     desk = attachWorkshop(root, {
         catalog: deskCatalog, info: currentDeskInfo, save: safeLocalStorageSet, prepare: prepareDesk,
         request: requestRole, stream: getIndepStreamEnabled, timeout: getIndepTimeoutSec,
@@ -2027,15 +2028,14 @@ function openWorkshop() {
 
 
 async function openCreatorPopup() {
-    if (document.querySelector('#pw-workshop')) return;
-    desk?.cancel();
-    desk = null;
+    if (creatorPopup?.isOpen()) return;
     isEditingTemplate = false;
     const context = getContext();
     loadData();
 
     // Pre-load current user avatar in background
     fetchAvatarAsBase64().then(b64 => {
+        if (!root?.isConnected) return;
         currentUserAvatarBase64 = b64;
         if ($('#pw-avatar-strip').length) renderAvatarStrip();
     });
@@ -2649,9 +2649,19 @@ async function openCreatorPopup() {
 </div>
 `;
 
-    callPopup(html, 'text', '', { wide: true, large: true, okButton: "Close" });
+    const closed = callPopup(html, 'text', '', { wide: true, large: true, okButton: "Close" });
+    const root = document.querySelector('#pw-workshop')?.closest('.pw-wrapper');
+    if (!root) return;
+    creatorPopup = trackPopup(root, closed, () => {
+        if (creatorPopup?.root !== root) return;
+        desk?.dispose();
+        desk = null;
+        creatorPopup = null;
+        flushPendingSave?.();
+    });
 
     updatePromise.then(updateInfo => {
+        if (!root.isConnected) return;
         hasNewVersion = !!updateInfo;
         const $container = $('#pw-update-container');
         const $badge = $('#pw-new-badge');
@@ -2675,6 +2685,7 @@ async function openCreatorPopup() {
     $('#pw-prompt-editor').val(promptsCache.personaGen);
     renderTemplateChips();
     loadAvailableWorldBooks().then(() => {
+        if (!root.isConnected) return;
         renderWiBooks();
         const options = availableWorldBooks.length > 0 ? availableWorldBooks.map(b => `<option value="${b}">${b}</option>`).join('') : `<option disabled>未找到世界书</option>`;
         $('#pw-wi-select').html(`<option value="">-- 添加参考/目标世界书 --</option>${options}`);
@@ -2718,7 +2729,7 @@ const savedTheme = uiStateCache.theme || 'style.css';
     if (chatConf.enabled) {
         $('#pw-chat-infer-main-toggle').prop('checked', true).trigger('change');
     }
-    openWorkshop();
+    openWorkshop(root);
 }
 
 // ============================================================================
@@ -3608,14 +3619,16 @@ function bindEvents() {
 
     let saveTimeout;
     const saveCurrentState = () => {
+        const root = creatorPopup?.root;
+        if (!root) return;
         clearTimeout(saveTimeout);
-        saveTimeout = setTimeout(() => {
-            // [Fix 2] CRITICAL: Guard Clause to prevent wiping on close
-            if ($('#pw-request').length === 0) return;
-
-            const curReq = $('#pw-request').val();
-            const curRes = $('#pw-result-text').val();
-            const hasRes = $('#pw-result-area').css('display') !== 'none';
+        flushPendingSave = () => {
+            clearTimeout(saveTimeout);
+            flushPendingSave = null;
+            const curReq = root.querySelector('#pw-request')?.value;
+            const curRes = root.querySelector('#pw-result-text')?.value;
+            if (curReq == null || curRes == null) return;
+            const hasRes = root.querySelector('#pw-result-area')?.style.display !== 'none';
 
             if (uiStateCache.generationMode === 'npc') {
                 npcContext.request = curReq;
@@ -3629,9 +3642,10 @@ function bindEvents() {
 
             saveData(); 
             
-            saveApiSettings();
-        }, 1200); 
-    };           
+            if (root.isConnected) saveApiSettings();
+        };
+        saveTimeout = setTimeout(flushPendingSave, 1200);
+    };
     
     $(document).on('input.pw change.pw', '#pw-request, #pw-result-text, #pw-wi-toggle, #pw-indep-stream, .pw-input, .pw-select', saveCurrentState);
 
@@ -4027,12 +4041,13 @@ function bindEvents() {
     });
 
     $(document).on('click.pw', '#pw-btn-apply', async function () {
+        const root = this.closest('.pw-wrapper');
         const content = $('#pw-result-text').val();
         if (!content) return toastr.warning("内容为空");
         const name = $('.persona_name').first().text().trim() || $('h5#your_name').text().trim() || "User";
         await forceSavePersona(name, content);
         toastr.success(TEXT.TOAST_SAVE_SUCCESS(name));
-        $('.popup_close').click();
+        if (root?.isConnected) root.closest('#dialogue_popup, dialog, .popup')?.querySelector('#dialogue_popup_ok, .popup_close')?.click();
     });
 
     $(document).on('click.pw', '#pw-clear', function () {
