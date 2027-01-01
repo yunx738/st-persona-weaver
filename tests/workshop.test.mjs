@@ -344,3 +344,37 @@ test('length-limited JSON and streaming replies expose a correctable partial dra
     const reply = new Response('data: {"choices":[{"delta":{"content":"名前: 秋"}}]}\n\ndata: {"choices":[{"finish_reason":"length"}]}\n\n');
     await assert.rejects(readSSEResponse(reply), check);
 });
+
+test('each role and legacy generation default to 32K and support independent overrides', async () => {
+    const { outputLimit, sendIndependentRequest, sendMainApiRequest } = await import('../api-client.js');
+    for (const role of ['reader','writer','editor','translator','legacy']) {
+        assert.equal(outputLimit({}, role), 32768);
+        assert.equal(outputLimit({ [role]: 64000 }, role), 64000);
+        assert.equal(outputLimit({ [role]: -1 }, role), 32768);
+    }
+    const messages = [{ role: 'user', content: '原稿' }];
+    for (const maxTokens of [undefined, 64000]) {
+        const expected = maxTokens ?? 32768;
+        await sendIndependentRequest({ url: 'https://example.test/v1', model: 'test', messages, maxTokens,
+            fetchImpl: async (_, req) => {
+                assert.equal(JSON.parse(req.body).max_tokens, expected);
+                return Response.json({ choices: [{ message: { content: 'ok' } }] });
+            } });
+        const context = {
+            generateRaw: async opts => { assert.equal(opts.responseLength, expected); return 'ok'; },
+            ConnectionManagerRequestService: { sendRequest: async (_, __, limit) => {
+                assert.equal(limit, expected);
+                return 'ok';
+            } },
+        };
+        await sendStProfileRequest({ profileId: 'profile', messages, maxTokens, context });
+        await sendMainApiRequest({ messages, maxTokens, context, tavernHelper: { generateRaw: assert.fail } });
+    }
+});
+
+test('truncated ST responses retain any visible text', async () => {
+    const context = { ConnectionManagerRequestService: { sendRequest: async () => ({
+        content: '未完成', finish_reason: 'length',
+    }) } };
+    await assert.rejects(sendStProfileRequest({ profileId: 'test', context }), err => err.partialText === '未完成');
+});

@@ -2,7 +2,7 @@
 import { extension_settings, getContext } from "../../../extensions.js";
 import { saveSettingsDebounced, callPopup, getRequestHeaders, saveChat, reloadCurrentChat, saveCharacterDebounced } from "../../../../script.js";
 import {
-    isAnthropicEndpoint,
+    isAnthropicEndpoint, outputLimit,
     normalizeEndpointUrl,
     buildRequestHeaders,
     readSSEResponse,
@@ -27,7 +27,7 @@ import { attachWorkshop } from "./agent-controller.js";
 import { trackPopup } from "./popup-session.js";
 
 const extensionName = "st-persona-weaver";
-const CURRENT_VERSION = "4.0.2";
+const CURRENT_VERSION = "4.0.3";
 
 const UPDATE_CHECK_URL = "https://raw.githubusercontent.com/yunx738/st-persona-weaver/main/manifest.json";
 
@@ -385,7 +385,6 @@ const defaultSettings = {
     indepTimeout: 300,
     // 流式输出。默认开启，避免 Cloudflare / 酒馆后端 / 中转站的 504 Gateway Timeout。
     indepStream: true
-    // max_tokens 由 resolveMaxTokens() 按模型名自动推断，不放在设置里
 };
 
 const TEXT = {
@@ -1255,10 +1254,9 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
 
         updateDebugView(promptArray);
 
+        const maxTokens = generationLimit('legacy');
         const doRequest = async (messages) => {
             if (apiConfig.apiSource === 'independent') {
-                const isAnthropic = isAnthropicEndpoint(apiConfig.indepApiUrl);
-                const maxTokens = resolveMaxTokens(apiConfig.indepApiModel, isAnthropic);
                 return await sendIndependentRequest({
                     url: apiConfig.indepApiUrl,
                     apiKey: apiConfig.indepApiKey,
@@ -1274,14 +1272,14 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
                 return await sendStProfileRequest({
                     profileId: apiConfig.stProfileId,
                     messages,
-                    maxTokens: 4096,
+                    maxTokens,
                     useStream,
                     signal: controller.signal,
                     context: getContext(),
                 });
             }
             return await sendMainApiRequest({
-                messages,
+                messages, maxTokens,
                 useStream,
                 prefillContent,
                 tavernHelper: window.TavernHelper || null,
@@ -1293,6 +1291,7 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
         try {
             responseContent = await doRequest(promptArray);
         } catch (err) {
+            if (err?.partialText) throw err;
             const errStr = formatApiError(err, { timeoutSec, timedOutBySelf });
             const errLower = errStr.toLowerCase();
             const isBadRequest = errLower.includes('400') || errLower.includes('bad request') || errLower.includes('invalid') || errLower.includes('prefill');
@@ -1321,6 +1320,13 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
 
         return cleaned || lastRawResponse.trim();
     } catch (e) {
+        if (e?.partialText) {
+            const { data, key } = currentDeskInfo();
+            data.legacyPartial = e.partialText;
+            safeLocalStorageSet(key, JSON.stringify(data));
+            $('#pw-legacy-partial textarea').val(e.partialText);
+            $('#pw-legacy-partial').show().prop('open', true);
+        }
         console.error("[PW] 生成错误:", e);
         throw new Error(formatApiError(e, { timeoutSec, timedOutBySelf }));
     } finally {
@@ -1540,40 +1546,11 @@ function getIndepStreamEnabled() {
     return true;
 }
 
-// 根据模型名自动推断合理的 max_tokens，无需用户配置。
-// 若用户想强制覆盖，仍保留隐藏入口：手动在 DevTools 给 localStorage 的
-// pw_state_* → localConfig.indepMaxTokensOverride 写一个正整数即可。
-// （特地换了 key，避免 v3.4.3 残留的 indepMaxTokens=32000 把 Claude 3.5 打成 400）
-// 返回 0 表示"不发送 max_tokens 字段"，仅 OpenAI 兼容分支可用；Anthropic 必填故永远不返回 0。
-function resolveMaxTokens(modelName, isAnthropic) {
-    // 1) 隐藏的手动覆盖（仅极端场景使用）
-    try {
-        const saved = loadState();
-        if (saved && saved.localConfig && Number.isInteger(saved.localConfig.indepMaxTokensOverride)) {
-            const v = saved.localConfig.indepMaxTokensOverride;
-            if (v >= 0 && v <= 200000) return v;
-        }
-    } catch {}
+const limitLabels = { reader: '读稿', writer: '主笔', editor: '审稿', translator: '翻译', legacy: '旧版' };
 
-    const m = String(modelName || '').toLowerCase();
-
-    if (isAnthropic) {
-        // Claude 4 / 4.x 系列 (sonnet-4, opus-4, sonnet-4-5, opus-4-1, haiku-4-5 等)：
-        // 上限 32K~64K，取安全值 32000
-        if (/claude-(?:[a-z]+-)?4(?:[-.]|$|\b)/.test(m)) return 32000;
-        // Claude 3.7 Sonnet：上限 64K，取安全值 32000
-        if (/claude-3[-.]7/.test(m)) return 32000;
-        // Claude 3.5 (Sonnet / Haiku)：硬限 8192
-        if (/claude-3[-.]5/.test(m)) return 8192;
-        // Claude 3 原版 (opus/sonnet/haiku 20240229~20240307)：硬限 4096
-        if (/claude-3-(?:opus|sonnet|haiku)/.test(m)) return 4096;
-        // Claude 2 / 未识别型号：安全中值 8192
-        return 8192;
-    }
-
-    // OpenAI 兼容分支（含 GPT / Gemini / DeepSeek / OpenRouter / 中转站 / 本地模型）
-    // 返回 0 让调用端省略 max_tokens 字段，服务端使用模型默认最大值 —— 对长 YAML 最友好。
-    return 0;
+function generationLimit(role) {
+    const input = document.getElementById('pw-limit-' + role);
+    return outputLimit(input ? { [role]: input.value } : loadState().localConfig?.outputLimits, role);
 }
 
 // SSE 流式解析已提取至 ./api-client.js (readSSEResponse)
@@ -1931,21 +1908,22 @@ function deskCatalog() {
 }
 
 async function requestRole(role, messages, config, signal, useStream, onDelta, onText) {
-    const limit = role === 'reader' ? 1200 : role === 'editor' ? 2400 : 0;
+    const maxTokens = generationLimit(role);
+    const auxiliary = role === 'reader' || role === 'editor';
     if (config.apiSource === 'independent') {
         const model = config.indepApiModel;
         return sendIndependentRequest({
             url: config.indepApiUrl, apiKey: config.indepApiKey, model,
-            messages, signal, useStream, onDelta, temperature: limit ? 0.3 : 1,
-            maxTokens: limit || resolveMaxTokens(model, isAnthropicEndpoint(config.indepApiUrl)),
+            messages, signal, useStream, onDelta, temperature: auxiliary ? 0.3 : 1,
+            maxTokens,
         });
     }
     if (config.apiSource === 'st_profile') {
         return sendStProfileRequest({
-            profileId: config.stProfileId, messages, maxTokens: limit || 8192, useStream, signal, onText, context: getContext(),
+            profileId: config.stProfileId, messages, maxTokens, useStream, signal, onText, context: getContext(),
         });
     }
-    return sendMainApiRequest({ messages, useStream, tavernHelper: window.TavernHelper || null, context: getContext() });
+    return sendMainApiRequest({ messages, maxTokens, useStream, tavernHelper: window.TavernHelper || null, context: getContext() });
 }
 
 async function prepareDesk(job, signal) {
@@ -2145,6 +2123,9 @@ async function openCreatorPopup() {
                 <div class="pw-load-btn" id="pw-btn-load-current">载入已有人设</div>
             </div>
 
+            <details id="pw-legacy-partial" style="display:${activeData.legacyPartial ? 'block' : 'none'}"><summary>旧版上次截断的内容</summary>
+                <textarea readonly rows="8" style="width:100%">${_esc(activeData.legacyPartial || '')}</textarea>
+            </details>
             <section id="pw-workshop" aria-label="真寻人设工坊"></section>
             <div>
                 <div class="pw-tags-header">
@@ -2431,6 +2412,13 @@ async function openCreatorPopup() {
                     </select>
                 </div>
 
+                <details style="margin:8px 0;text-align:left">
+                    <summary>输出上限（tokens）</summary>
+                    <p>各步骤默认 32768。按模型支持的长度调整，留空恢复默认。酒馆助手处理图片或接管主 API 时，长度跟随酒馆设置。</p>
+                    ${Object.entries(limitLabels).map(([role, name]) => `<label class="pw-row">${name}
+                        <input type="number" min="1" step="1" class="pw-input" id="pw-limit-${role}" value="${outputLimit(config.outputLimits, role)}" style="flex:1;min-width:0">
+                    </label>`).join('')}
+                </details>
                 <!-- 酒馆连接配置（通过 SillyTavern 后端转发，彻底避免浏览器 CORS 跨域错误） -->
                 <div id="pw-st-profile-settings" style="display:${config.apiSource === 'st_profile' ? 'flex' : 'none'}; flex-direction:column; gap:10px; margin-top:8px;">
                     <div class="pw-row">
@@ -2896,7 +2884,7 @@ function bindEvents() {
             if (timeoutInput > 0) currentLc.indepTimeout = Math.min(1800, Math.max(30, timeoutInput));
             const $streamEl = $('#pw-indep-stream');
             if ($streamEl.length) currentLc.indepStream = $streamEl.prop('checked');
-            // max_tokens 现在由 resolveMaxTokens() 按模型名自动推断，不再有 UI 可配置
+            currentLc.outputLimits = Object.fromEntries(Object.keys(limitLabels).map(role => [role, generationLimit(role)]));
             currentLc.extraBooks = window.pwExtraBooks || [];
 
             // --- 自动热保存至当前选中配置 ---
@@ -2926,6 +2914,8 @@ function bindEvents() {
     $(document).on('change.pw', '#pw-api-url,#pw-api-key,#pw-api-profile-name,#pw-api-model-manual,#pw-api-model-select,#pw-api-source,#pw-st-profile-select', () => {
         queueMicrotask(saveApiSettings);
     });
+
+    $(document).on('change.pw', '[id^="pw-limit-"]', saveApiSettings);
 
     // 1. 新建配置 (生成空白档并自动选中)
     $(document).on('click.pw', '#pw-api-profile-add', function(e) {
@@ -3043,6 +3033,7 @@ function bindEvents() {
 
         // 3. Load target data
         const targetData = mode === 'npc' ? npcContext : userContext;
+        $('#pw-legacy-partial').toggle(!!targetData.legacyPartial).find('textarea').val(targetData.legacyPartial || '');
         $('#pw-request').val(targetData.request);
         $('#pw-result-text').val(targetData.result);
         $('#pw-template-text').val(targetData.template);
@@ -4055,6 +4046,8 @@ function bindEvents() {
         if (confirm("清空本次要求、稿件和未完成进度？写作约定会保留。")) {
             const { data, key } = currentDeskInfo();
             delete data.manuscript;
+            delete data.legacyPartial;
+            $('#pw-legacy-partial').hide().find('textarea').val('');
             Object.assign(data, { request: '', result: '', hasResult: false });
             safeLocalStorageSet(key, JSON.stringify(data));
             desk?.clear();

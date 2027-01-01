@@ -1,3 +1,10 @@
+export const DEFAULT_OUTPUT_LIMIT = 32768;
+
+export function outputLimit(limits, role) {
+    const value = Number(limits?.[role]);
+    return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_OUTPUT_LIMIT;
+}
+
 // ============================================================================
 // Persona Weaver - Unified API Client & Response Normalizer
 // Pure ES module (no DOM/jQuery dependency) for easy offline unit testing.
@@ -141,7 +148,9 @@ export function extractContentBlocksText(content) {
  * legacy completions, OpenAI Responses API, and detects HTTP-200 embedded error payloads.
  */
 export function extractTextFromJsonResponse(json, isAnthropic = false) {
-    const text = readCompletionText(json, isAnthropic);
+    let text;
+    try { text = readCompletionText(json, isAnthropic); }
+    catch (error) { checkOutputLimit(json, ''); throw error; }
     checkOutputLimit(json, text);
     return text;
 }
@@ -207,9 +216,9 @@ function readCompletionText(json, isAnthropic) {
 }
 
 function checkOutputLimit(frame, partialText) {
-    const reason = frame?.choices?.[0]?.finish_reason || frame?.stop_reason || frame?.delta?.stop_reason || frame?.incomplete_details?.reason;
+    const reason = frame?.choices?.[0]?.finish_reason || frame?.finish_reason || frame?.stop_reason || frame?.delta?.stop_reason || frame?.incomplete_details?.reason;
     if (!['length', 'max_tokens', 'max_output_tokens'].includes(reason)) return;
-    const error = new Error('输出达到模型长度上限，请缩短要求或更换模型。');
+    const error = new Error('输出达到上限。可在 API 页调高对应的输出上限，服务商也可能另有限制。');
     error.partialText = partialText;
     throw error;
 }
@@ -540,7 +549,7 @@ export async function sendIndependentRequest({
     model = '',
     messages = [],
     useStream = true,
-    maxTokens = 0,
+    maxTokens = DEFAULT_OUTPUT_LIMIT,
     temperature = 1.0,
     signal = undefined,
     onDelta = null,
@@ -560,7 +569,7 @@ export async function sendIndependentRequest({
         bodyObj = {
             model: modelName,
             messages: nonSystem,
-            max_tokens: maxTokens > 0 ? maxTokens : 8192,
+            max_tokens: maxTokens > 0 ? maxTokens : DEFAULT_OUTPUT_LIMIT,
             temperature,
         };
         if (system) bodyObj.system = system;
@@ -608,7 +617,7 @@ export async function sendIndependentRequest({
 export async function sendStProfileRequest({
     profileId,
     messages = [],
-    maxTokens = 4096,
+    maxTokens = DEFAULT_OUTPUT_LIMIT,
     useStream = true,
     signal = undefined,
     context = null,
@@ -636,15 +645,20 @@ export async function sendStProfileRequest({
         let text = '';
         for await (const frame of stream) {
             signal?.throwIfAborted();
-            if (typeof frame?.text !== 'string') continue;
-            text = frame.text;
-            onText?.(text);
+            if (typeof frame?.text === 'string') {
+                text = frame.text;
+                onText?.(text);
+            }
+            checkOutputLimit(frame, text);
         }
         if (!text.trim()) throw new Error('酒馆连接配置没有返回流式正文。');
         return text;
     }
     if (typeof result === 'string') return result;
-    if (result && typeof result.content === 'string') return result.content;
+    if (result && typeof result.content === 'string') {
+        checkOutputLimit(result, result.content);
+        return result.content;
+    }
     if (result && typeof result === 'object') {
         return extractTextFromJsonResponse(result, false);
     }
@@ -653,19 +667,19 @@ export async function sendStProfileRequest({
 
 /**
  * Send a request using SillyTavern's Main API.
- * Fallback order:
- *  1) TavernHelper.generateRaw (if installed)
- *  2) SillyTavern native context.generateRaw
- *  3) SillyTavern native context.generateQuietPrompt
+ * Native raw text requests accept a per-request responseLength. Keep the
+ * helper for image prompts and hosts without the native raw API.
  */
 export async function sendMainApiRequest({
     messages = [],
     useStream = true,
     prefillContent = '',
+    maxTokens = DEFAULT_OUTPUT_LIMIT,
     tavernHelper = null,
     context = null,
 } = {}) {
-    if (tavernHelper && typeof tavernHelper.generateRaw === 'function') {
+    const images = messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type === 'image_url'));
+    if ((images || typeof context?.generateRaw !== 'function') && typeof tavernHelper?.generateRaw === 'function') {
         return await tavernHelper.generateRaw({
             user_input: '',
             ordered_prompts: messages,
@@ -699,6 +713,7 @@ export async function sendMainApiRequest({
             systemPrompt,
             prefill: assistantPrefill || undefined,
             quietToLoud: false,
+            responseLength: maxTokens,
             skipWIAN: true,
         });
     }
@@ -707,6 +722,7 @@ export async function sendMainApiRequest({
         const combined = systemPrompt ? `${systemPrompt}\n\n${userPrompt}` : userPrompt;
         return await context.generateQuietPrompt({
             quietPrompt: combined,
+            responseLength: maxTokens,
             skipWIAN: true,
         });
     }
